@@ -233,8 +233,13 @@ func populateConfigValues(item *softwareItem) {
 	}
 	for i := range item.Configs {
 		key := item.Configs[i].Key
-		val := findPHPIniValue(content, key)
-		if val == "" {
+		var val string
+		switch item.Name {
+		case "PHP":
+			val = executor.PHPIniValue(content, key)
+		case "MariaDB":
+			val = findMariaDBIniValue(content, key)
+		case "Redis":
 			val = executor.FindRedisConfigValue(content, key)
 		}
 		if val != "" {
@@ -466,8 +471,10 @@ func (h *SoftwareHandler) SaveConfig(c *gin.Context) {
 	switch req.Name {
 	case "Redis":
 		oldValue = executor.FindRedisConfigValue(content, req.Key)
+	case "PHP":
+		oldValue = executor.PHPIniValue(content, req.Key)
 	default:
-		oldValue = findPHPIniValue(content, req.Key)
+		oldValue = findMariaDBIniValue(content, req.Key)
 	}
 
 	// Simple backup
@@ -477,7 +484,7 @@ func (h *SoftwareHandler) SaveConfig(c *gin.Context) {
 	var newContent string
 	switch req.Name {
 	case "PHP":
-		newContent = replaceIniValue(content, req.Key, req.Value)
+		newContent = executor.SetPHPIniValue(content, req.Key, req.Value)
 	case "Redis":
 		newContent = executor.ReplaceRedisConfigValue(content, req.Key, req.Value)
 	default:
@@ -922,7 +929,7 @@ func replaceIniValue(content, key, value string) string {
 	return strings.Join(lines, "\n")
 }
 
-func findPHPIniValue(content, key string) string {
+func findMariaDBIniValue(content, key string) string {
 	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, ";") || strings.HasPrefix(trimmed, "#") {

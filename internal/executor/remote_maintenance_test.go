@@ -289,3 +289,18 @@ func TestMaintainRemoteBackupsRejectsConcurrentRun(t *testing.T) {
 		t.Fatalf("MaintainRemoteBackups concurrent error=%v", err)
 	}
 }
+
+func TestLocalDatabaseBackupDoesNotRepairMissingFileChain(t *testing.T) {
+	full := maintenanceFileRow(1, "full.tar.gz", "full")
+	dump := remoteMaintenanceRow{id: full.id, siteID: full.siteID, domain: full.domain, source: BackupSourceDB, subdir: "db", filename: "database.sql.gz"}
+	deps := testRemoteMaintenanceDeps([]remoteMaintenanceRow{full, dump}, map[string]bool{})
+	deps.localRegular = func(row remoteMaintenanceRow) (string, bool) {
+		return "/local/database.sql.gz", row.source == BackupSourceDB
+	}
+	deps.sync = func(remoteMaintenanceRow, string) bool { return false }
+	status := ""
+	deps.setState = func(_ int, value, _ string) { status = value }
+	if _, err := maintainRemoteBackupsWith(false, deps); err != nil || status != "rebuild_required" {
+		t.Fatalf("status=%q err=%v", status, err)
+	}
+}

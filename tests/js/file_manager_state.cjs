@@ -180,3 +180,22 @@ test('chunk upload preserves its destination during confirmation and navigation'
     assert.equal(complete.path, init.path);
     assert.equal(page.uploading, false);
 });
+
+test('cross-site cut explains retained originals and refreshes only after a confirmed copy', async () => {
+    for (const consent of [false, true]) {
+        const paths = [], prompts = [], refreshed = [], messages = [];
+        const { page } = setup({
+            confirmModal: async message => { prompts.push(message); return consent; },
+            api: async url => { paths.push(url); return { success: true, data: { message: 'originals retained' } }; },
+            showToast: message => messages.push(message),
+        });
+        page.clipboard = { action: 'cut', site_id: '4', src_path: '/source', names: ['note.txt'] };
+        page.refreshLocation = target => refreshed.push(target.siteID);
+        await page.pasteItems();
+        assert.deepEqual(prompts, ['files.cross_site_move_confirm']);
+        assert.deepEqual(paths, consent ? ['/files/move'] : []);
+        assert.deepEqual(refreshed, consent ? ['1'] : []);
+        assert.deepEqual(messages, consent ? ['originals retained'] : []);
+        assert.equal(page.clipboard === null, consent);
+    }
+});

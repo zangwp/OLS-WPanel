@@ -56,43 +56,18 @@ func ApplyWPPasswordResetMode(webRoot, systemUser, mode string) error {
 		return err
 	}
 
-	muDir, err := managedWordPressPath(webRoot, "wp-content", "mu-plugins")
-	if err != nil {
-		return fmt.Errorf("password reset mu-plugin path: %w", err)
-	}
 	pluginPath, err := managedWordPressPath(webRoot, "wp-content", "mu-plugins", wpPasswordResetPluginFile)
 	if err != nil {
 		return fmt.Errorf("password reset mu-plugin path: %w", err)
 	}
 	if mode == PasswordResetModeAllow {
-		if _, statErr := os.Lstat(pluginPath); statErr == nil {
-			if rmErr := os.Remove(pluginPath); rmErr != nil {
-				return fmt.Errorf("remove password reset mu-plugin: %w", rmErr)
-			}
-		}
-		return nil
+		return removeManagedPHPFile(webRoot, pluginPath)
 	}
-
-	if err := os.MkdirAll(muDir, 0755); err != nil {
-		return fmt.Errorf("create mu-plugins dir: %w", err)
+	owner, err := ensureManagedMUDirectory(webRoot, systemUser)
+	if err != nil {
+		return err
 	}
-	content := renderWPPasswordResetPlugin(mode)
-	if err := writeManagedPHPFile(webRoot, pluginPath, []byte(content), 0644); err != nil {
-		return fmt.Errorf("write password reset mu-plugin: %w", err)
-	}
-
-	systemUser = strings.TrimSpace(systemUser)
-	if systemUser != "" {
-		// The site user running LSPHP must own the mu-plugin to read it.
-		// Report chown failures so a successful save cannot silently leave the policy ineffective.
-		if chErr := ChownSitePath(pluginPath, webRoot, systemUser); chErr != nil {
-			return fmt.Errorf("chown password reset mu-plugin to %s: %w", systemUser, chErr)
-		}
-		if chErr := ChownSitePath(muDir, webRoot, systemUser); chErr != nil {
-			return fmt.Errorf("chown mu-plugins dir to %s: %w", systemUser, chErr)
-		}
-	}
-	return nil
+	return publishManagedPHP(webRoot, pluginPath, []byte(renderWPPasswordResetPlugin(mode)), 0644, owner)
 }
 
 func WPPasswordResetModeMatches(webRoot, mode string) (bool, error) {
@@ -104,18 +79,15 @@ func WPPasswordResetModeMatches(webRoot, mode string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	data, err := os.ReadFile(pluginPath)
-	if mode == PasswordResetModeAllow {
-		if os.IsNotExist(err) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return false, nil
-	}
+	data, exists, err := readManagedSnapshot(webRoot, pluginPath, 64<<10)
 	if err != nil {
 		return false, err
+	}
+	if mode == PasswordResetModeAllow {
+		return !exists, nil
+	}
+	if !exists {
+		return false, os.ErrNotExist
 	}
 	return string(data) == renderWPPasswordResetPlugin(mode), nil
 }

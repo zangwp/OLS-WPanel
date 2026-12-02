@@ -137,7 +137,9 @@ func maintainRemoteBackupsWith(allowRebuild bool, deps remoteMaintenanceDeps) (i
 			continue
 		}
 		if localPath, exists := deps.localRegular(*row); exists {
-			localFiles[row.id] = true
+			if row.source == BackupSourceFile {
+				localFiles[row.id] = true
+			}
 			if deps.sync(*row, localPath) {
 				remoteKeys[key] = true
 				row.status = "synced"

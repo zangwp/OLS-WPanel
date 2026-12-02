@@ -557,6 +557,7 @@ var i18nKeys = []string{
 	"website.litespeed_plugin_missing",
 	"website.litespeed_plugin_inactive",
 	"website.optimizer_retire_confirm", "website.optimizer_retire_done",
+	"website.optimizer_revoke_confirm", "website.optimizer_revoke_done",
 	"website.litespeed_plugin_active",
 	"anomaly.disabled", "anomaly.pending", "anomaly.last_success", "anomaly.post_count", "anomaly.application_password_count", "anomaly.application_password_pending", "anomaly.database_object_count", "anomaly.database_object_pending",
 	"anomaly.plugin_required", "anomaly.multisite_unsupported", "anomaly.site_busy", "anomaly.site_unavailable",
@@ -662,6 +663,7 @@ var i18nKeys = []string{
 	"backups.recovery_running",
 	"backups.recovery_status_unknown",
 	"backups.recovery_access_active",
+	"backups.recovery_access_paused",
 	"backups.recovery_still_maintenance",
 	"backups.authorize_delete_tasks",
 	"backups.authorize_rebuild_tasks",
@@ -871,6 +873,7 @@ var i18nKeys = []string{
 	"settings.refresh",
 	"settings.restoring",
 	"settings.panel_db_restore_status_unknown",
+	"settings.panel_db_restore_result_unavailable",
 	"settings.save_account_settings",
 	"settings.save_ai_settings",
 	"settings.save_failed",
@@ -907,10 +910,11 @@ var i18nKeys = []string{
 	"settings.total_records",
 	"settings.unknown_error",
 	"settings.up_to_date_message",
-	"settings.update_completed_refresh",
 	"settings.update_completed_restart",
 	"settings.update_now",
 	"settings.update_started",
+	"settings.update_relogin",
+	"settings.update_version_unconfirmed",
 	"settings.update_status_timeout",
 	"settings.update_status_waiting",
 	"settings.updated",
@@ -1465,6 +1469,7 @@ var i18nKeys = []string{
 	"files.item_count",
 	"files.mkdir_success",
 	"files.pagination_summary",
+	"files.cross_site_move_confirm",
 	"files.paste_target_required",
 	"files.permissions_fixed",
 	"files.prompt_archive_name",
@@ -2365,6 +2370,10 @@ func SetupRouter(cfg *config.Config, tmplFS embed.FS, staticFS embed.FS, version
 
 // The server must stop notification delivery before closing its database.
 func SetupRouterWithCleanup(cfg *config.Config, tmplFS embed.FS, staticFS embed.FS, version string, configPath string) (*gin.Engine, func()) {
+	return SetupRouterForStartup(cfg, tmplFS, staticFS, version, configPath, nil)
+}
+
+func SetupRouterForStartup(cfg *config.Config, tmplFS embed.FS, staticFS embed.FS, version string, configPath string, ready <-chan struct{}) (*gin.Engine, func()) {
 	panelVersion = version
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -2415,7 +2424,7 @@ func SetupRouterWithCleanup(cfg *config.Config, tmplFS embed.FS, staticFS embed.
 	if err != nil {
 		log.Panicf("cannot initialize account security: %v", err)
 	}
-	auditService := accountsecurity.NewAuditService(db)
+	auditService := accountsecurity.NewAuditServiceAfter(db, ready)
 	auditService.SetNotifier(executor.SendAccountSecurityNotification)
 	r.Use(middleware.ScanDefense(db, cfg.Panel.RandomSuffix))
 
@@ -2465,6 +2474,7 @@ func SetupRouterWithCleanup(cfg *config.Config, tmplFS embed.FS, staticFS embed.
 	})
 
 	panelGroup.GET("/login", func(c *gin.Context) {
+		c.Header("X-OLS-Panel-Version", version)
 		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 		c.Header("Pragma", "no-cache")
 		i18n.MaybeSetLanguageCookie(c.Writer, c.Request)

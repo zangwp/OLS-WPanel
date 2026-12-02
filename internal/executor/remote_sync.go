@@ -558,7 +558,7 @@ func remoteHasFullBackupContext(ctx context.Context, domain, host string, port i
 		cmd = exec.CommandContext(probeCtx, "sshpass", args...)
 		cmd.Env = append(os.Environ(), "SSHPASS="+password)
 	}
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -621,7 +621,7 @@ func listRsyncRemoteFiles(host string, port int, username, authType, password, r
 		cmd = exec.CommandContext(ctx, "sshpass", args...)
 		cmd.Env = append(os.Environ(), "SSHPASS="+password)
 	}
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -815,7 +815,7 @@ func syncBackupToRsyncContext(ctx context.Context, localFile string, source Back
 		cmd.Env = append(os.Environ(), "SSHPASS="+password)
 	}
 	domain, _, _ := strings.Cut(relPath, "/")
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -974,7 +974,7 @@ func deleteRemoteBackupFileFromTargetContext(ctx context.Context, target remoteB
 		cmd = exec.CommandContext(deleteCtx, "sshpass", args...)
 		cmd.Env = append(os.Environ(), "SSHPASS="+target.password)
 	}
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		if deleteCtx.Err() != nil {
 			return fmt.Errorf("删除远程旧备份失败: %w", deleteCtx.Err())

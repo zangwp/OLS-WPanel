@@ -45,6 +45,7 @@ type siteBackupReadLocker interface {
 // production uses the real OLS, MariaDB and Linux implementations below.
 var (
 	siteBackupSQL                = runSiteBackupSQL
+	siteBackupSQLCommand         = exec.CommandContext
 	siteBackupValidateFilesystem = validateSiteBackupUserAndFilesystem
 	siteBackupStopUser           = stopSiteBackupUserProcesses
 	siteBackupUserStopped        = ensureSiteBackupUserStopped
@@ -53,6 +54,7 @@ var (
 	siteBackupUnmountReadOnly    = unmountSiteBackupReadOnly
 	siteBackupWriteVHost         = writeOLSFileAtomic
 	siteBackupRestartOLS         = testAndRestartOpenLiteSpeed
+	siteBackupReloadRegistry     = reloadOLSManagedRegistry
 	siteBackupLockTables         = func(ctx context.Context, site *models.Website, password string) (siteBackupReadLocker, error) {
 		return lockSiteBackupTables(ctx, site, password)
 	}
@@ -70,8 +72,22 @@ func loadSiteBackupWebsite(ctx context.Context, db *sql.DB, id int) (*models.Web
 	if err != nil {
 		return nil, err
 	}
-	err = db.QueryRowContext(ctx, `SELECT aliases,db_name,db_user,table_prefix,ols_vhost_config_path,ssl_enabled,ssl_cert_path,ssl_key_path FROM websites WHERE id=?`, id).Scan(&site.Aliases, &site.DBName, &site.DBUser, &site.TablePrefix, &site.OLSVHostConfigPath, &site.SSLEnabled, &site.SSLCertPath, &site.SSLKeyPath)
-	return site, err
+	err = db.QueryRowContext(ctx, `SELECT aliases,db_name,db_user,ols_vhost_config_path,ssl_enabled,ssl_cert_path,ssl_key_path FROM websites WHERE id=?`, id).Scan(&site.Aliases, &site.DBName, &site.DBUser, &site.OLSVHostConfigPath, &site.SSLEnabled, &site.SSLCertPath, &site.SSLKeyPath)
+	if err != nil {
+		return nil, err
+	}
+	// The panel schema does not store a table-prefix column. Bind to the
+	// live WordPress configuration through the same rooted reader as Adminer.
+	content, err := readWebsiteWPConfig(site)
+	if err != nil {
+		return nil, err
+	}
+	prefix, ok := siteBackupWPTablePrefix(string(content), siteSecurityPHPWithoutComments(string(content)))
+	if !ok {
+		return nil, errors.New("wp-config.php 的表前缀缺失或无效")
+	}
+	site.TablePrefix = prefix
+	return site, nil
 }
 
 func validateSiteBackupWebsite(ctx context.Context, site *models.Website) error {
@@ -116,41 +132,54 @@ func acquireSiteBackupCronLocks(ctx context.Context, site *models.Website) (io.C
 func runSiteBackupSQL(ctx context.Context, password, query string) (string, error) {
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(bounded, mariaDBClient(), databaseImportClientArgs("root", "--raw", "--skip-column-names", "-e", query)...)
+	cmd := siteBackupSQLCommand(bounded, mariaDBClient(), databaseImportClientArgs("root", "--raw", "--skip-column-names")...)
 	cmd.Env = databaseImportEnvironment(password)
+	cmd.Stdin = strings.NewReader(query + ";\n")
 	cmd.WaitDelay = time.Second
-	output := newBoundedCronOutput(256 << 10)
+	// A complete listing is required before executing generated table drops.
+	// Both the listing and the DDL can exceed Linux's per-argument limit.
+	output := newBoundedCronOutput(8 << 20)
 	cmd.Stdout = output
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("数据库停写检查或操作失败（请检查本地 MariaDB 版本与权限）: %w", err)
 	}
+	if output.truncated {
+		return "", errors.New("数据库停写查询结果超过安全上限")
+	}
 	return strings.TrimSpace(output.String()), nil
 }
 
+func readSiteBackupDatabaseAccount(ctx context.Context, site *models.Website, password string) (string, error) {
+	return siteBackupSQL(ctx, password, fmt.Sprintf("SELECT CONCAT(Host,CHAR(9),COALESCE(JSON_UNQUOTE(JSON_EXTRACT(Priv,'$.account_locked')),'false')) FROM mysql.global_priv WHERE User='%s'", site.DBUser))
+}
+
 func validateSiteBackupDatabase(ctx context.Context, site *models.Website, password string) error {
-	account, err := siteBackupSQL(ctx, password, fmt.Sprintf("SELECT CONCAT(Host,CHAR(9),COALESCE(JSON_UNQUOTE(JSON_EXTRACT(Priv,'$.account_locked')),'false')) FROM mysql.global_priv WHERE User='%s'", site.DBUser))
+	account, err := readSiteBackupDatabaseAccount(ctx, site, password)
 	if err != nil {
 		return err
 	}
 	if account != "localhost\tfalse" && account != "localhost\t0" {
 		return errors.New("站点数据库账户必须仅有 localhost 且原先未锁定；不自动修改既有锁定账户")
 	}
+	// MariaDB stores schema grants as patterns, including literal escapes in
+	// managed database names. Match the database against each grant pattern.
 	query := fmt.Sprintf(`SELECT
-	 (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA='%[1]s' AND GRANTEE NOT IN ("'%[2]s'@'localhost'","'root'@'localhost'"))+
+	 (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE BINARY '%[1]s' LIKE BINARY TABLE_SCHEMA ESCAPE 0x5C AND GRANTEE NOT IN ("'%[2]s'@'localhost'","'root'@'localhost'"))+
 	 (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA='%[1]s' AND GRANTEE NOT IN ("'%[2]s'@'localhost'","'root'@'localhost'"))+
 	 (SELECT COUNT(*) FROM information_schema.COLUMN_PRIVILEGES WHERE TABLE_SCHEMA='%[1]s' AND GRANTEE NOT IN ("'%[2]s'@'localhost'","'root'@'localhost'"))+
 	 (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE','CREATE','DROP','ALTER','TRIGGER','EVENT','CREATE ROUTINE','ALTER ROUTINE','EXECUTE','FILE','SUPER','GRANT OPTION') AND GRANTEE NOT IN ("'root'@'localhost'","'mysql'@'localhost'"))+
 	 (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA='%[1]s')+
 	 (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='%[1]s')+
 	 (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='%[1]s')+
-	 (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='%[1]s')`, site.DBName, site.DBUser)
+	 (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='%[1]s')+
+	 (SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA IS NOT NULL AND ((TABLE_SCHEMA='%[1]s' AND REFERENCED_TABLE_SCHEMA<>'%[1]s') OR (TABLE_SCHEMA<>'%[1]s' AND REFERENCED_TABLE_SCHEMA='%[1]s')))`, site.DBName, site.DBUser)
 	value, err := siteBackupSQL(ctx, password, query)
 	if err != nil {
 		return err
 	}
 	if value != "0" {
-		return errors.New("数据库存在共享权限、全局写账户或视图/例程/触发器/事件，首版无法安全冻结，未创建完整整站备份")
+		return errors.New("数据库存在共享权限、全局写账户、跨库引用或不支持的数据库对象，无法安全停写")
 	}
 	return nil
 }
@@ -312,7 +341,8 @@ func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *
 	}
 	enabled := olsVHostEnabledPath(config.AppConfig, path, site.Domain)
 	target, err := os.Readlink(enabled)
-	if err != nil || filepath.Clean(target) != path {
+	paused := f.pausedReinstall()
+	if (paused && !os.IsNotExist(err)) || (!paused && (err != nil || filepath.Clean(target) != path)) {
 		locks.Close()
 		return nil, errors.New("站点 OLS 启用配置不是预期的受管配置")
 	}
@@ -353,7 +383,11 @@ func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *
 		locks.Close()
 		return nil, err
 	}
-	result, err := database.GetDB().ExecContext(ctx, `UPDATE websites SET status='backup_maintenance',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='active' AND domain=? AND web_root=? AND db_name=? AND db_user=?`, site.ID, site.Domain, site.WebRoot, site.DBName, site.DBUser)
+	originalStatus := models.StatusActive
+	if paused {
+		originalStatus = models.StatusPaused
+	}
+	result, err := database.GetDB().ExecContext(ctx, `UPDATE websites SET status='backup_maintenance',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND domain=? AND web_root=? AND db_name=? AND db_user=?`, site.ID, originalStatus, site.Domain, site.WebRoot, site.DBName, site.DBUser)
 	if err != nil {
 		locks.Close()
 		return nil, err
@@ -365,11 +399,15 @@ func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *
 	}
 	// After the durable gate, any ambiguous failure retains an attention journal
 	// and requires explicit recovery. Never reopen live traffic in a defer.
-	if err = siteBackupWriteVHost(path, []byte(content), 0640); err == nil {
-		_, err = siteBackupRestartOLS()
+	if paused {
+		_, err = siteBackupReloadRegistry(config.AppConfig.Paths.OLSVHostsEnabled)
+	} else {
+		if err = siteBackupWriteVHost(path, []byte(content), 0640); err == nil {
+			_, err = siteBackupRestartOLS()
+		}
 	}
 	if err == nil {
-		err = siteBackupVerifyTraffic(ctx, site, manifest.Marker, true)
+		err = f.verifyBlockedTraffic(ctx)
 	}
 	if err == nil {
 		err = f.save("traffic_blocked")
@@ -543,7 +581,7 @@ func (f *siteBackupFreeze) check(ctx context.Context) error {
 	if current.Status != models.StatusBackupMaintenance || current.Domain != f.site.Domain || current.Aliases != f.site.Aliases || current.WebRoot != f.site.WebRoot || current.DBName != f.site.DBName || current.DBUser != f.site.DBUser || current.TablePrefix != f.site.TablePrefix {
 		return errors.New("维护期间网站绑定已变化，停止整站操作")
 	}
-	if err = siteBackupVerifyTraffic(ctx, f.site, f.manifest.Marker, true); err != nil {
+	if err = f.verifyBlockedTraffic(ctx); err != nil {
 		return err
 	}
 	if err = siteBackupUserStopped(ctx, f.site); err != nil {
@@ -555,16 +593,39 @@ func (f *siteBackupFreeze) check(ctx context.Context) error {
 	return nil
 }
 
+func (f *siteBackupFreeze) pausedReinstall() bool {
+	return f.manifest.Operation == wordpressReinstallOperation && f.manifest.ReinstallPaused
+}
+
+func (f *siteBackupFreeze) verifyBlockedTraffic(ctx context.Context) error {
+	if !f.pausedReinstall() {
+		return siteBackupVerifyTraffic(ctx, f.site, f.manifest.Marker, true)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if config.AppConfig == nil {
+		return errors.New("面板配置不可用")
+	}
+	enabled := olsVHostEnabledPath(config.AppConfig, f.manifest.VHostPath, f.site.Domain)
+	if _, err := os.Lstat(enabled); !os.IsNotExist(err) {
+		return errors.New("暂停网站的 OpenLiteSpeed 启用配置已变化")
+	}
+	return nil
+}
+
 func (f *siteBackupFreeze) readOnly(ctx context.Context) error {
-	f.manifest.ReadOnlyMount = true
-	if err := f.save("readonly_mount_intent"); err != nil {
+	if err := siteBackupMountReadOnly(f.site.WebRoot, func(id uint64, bootID string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f.manifest.ReadOnlyMount = true
+		f.manifest.MountUniqueID = id
+		f.manifest.MountBootID = bootID
+		return f.save("readonly_mount_intent")
+	}); err != nil {
 		return err
 	}
-	id, err := siteBackupMountReadOnly(f.site.WebRoot)
-	if err != nil {
-		return err
-	}
-	f.manifest.MountID = id
 	return f.save("frozen_readonly")
 }
 
@@ -572,11 +633,13 @@ func (f *siteBackupFreeze) releaseReadOnly() error {
 	if !f.manifest.ReadOnlyMount {
 		return nil
 	}
-	if err := siteBackupUnmountReadOnly(f.site.WebRoot, f.manifest.MountID); err != nil {
+	if err := siteBackupUnmountReadOnly(f.site.WebRoot, f.manifest.MountID, f.manifest.MountUniqueID, f.manifest.MountBootID); err != nil {
 		return err
 	}
 	f.manifest.ReadOnlyMount = false
 	f.manifest.MountID = 0
+	f.manifest.MountUniqueID = 0
+	f.manifest.MountBootID = ""
 	return f.save(f.manifest.Phase)
 }
 
@@ -585,7 +648,12 @@ func (f *siteBackupFreeze) thaw(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if current.Status != models.StatusBackupMaintenance && current.Status != models.StatusActive {
+	paused := f.pausedReinstall()
+	targetStatus := models.StatusActive
+	if paused {
+		targetStatus = models.StatusPaused
+	}
+	if current.Status != models.StatusBackupMaintenance && current.Status != targetStatus {
 		return errors.New("网站运行状态已被外部修改，不能自动解除维护")
 	}
 	if current.Domain != f.manifest.Domain || current.Aliases != f.manifest.Aliases || current.SystemUser != f.manifest.SystemUser || current.WebRoot != f.manifest.WebRoot || current.DBName != f.manifest.DBName || current.DBUser != f.manifest.DBUser || current.TablePrefix != f.manifest.TablePrefix || current.OLSVHostConfigPath != f.manifest.VHostPath {
@@ -602,24 +670,46 @@ func (f *siteBackupFreeze) thaw(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	maintenance, err := siteBackupMaintenanceRecoveryConfig(f.site, f.manifest, content)
-	if err != nil {
-		return err
+	var maintenance string
+	if paused {
+		if string(content) != f.manifest.OriginalVHost {
+			return errors.New("暂停网站的 OpenLiteSpeed 配置已变化")
+		}
+		if err = f.verifyBlockedTraffic(ctx); err != nil {
+			return err
+		}
+	} else {
+		if maintenance, err = siteBackupMaintenanceRecoveryConfig(f.site, f.manifest, content); err != nil {
+			return err
+		}
 	}
 	if f.manifest.DBAccountLocked {
 		if _, err = siteBackupSQL(ctx, f.password, fmt.Sprintf("ALTER USER '%s'@'localhost' ACCOUNT UNLOCK", f.site.DBUser)); err != nil {
 			return err
 		}
 	}
-	if err = siteBackupWriteVHost(f.manifest.VHostPath, []byte(f.manifest.OriginalVHost), 0640); err == nil {
-		_, err = siteBackupRestartOLS()
+	if !paused {
+		if err = siteBackupWriteVHost(f.manifest.VHostPath, []byte(f.manifest.OriginalVHost), 0640); err == nil {
+			_, err = siteBackupRestartOLS()
+		}
+		if err == nil {
+			err = siteBackupVerifyTraffic(ctx, f.site, f.manifest.Marker, false)
+		}
 	}
-	if err == nil {
-		err = siteBackupVerifyTraffic(ctx, f.site, f.manifest.Marker, false)
+	if err == nil && f.manifest.Operation == wordpressReinstallOperation {
+		// This marker precedes the durable status update. A crash before the
+		// update still permits recovery; after it, only temporary data remains.
+		phase := wordpressReinstallResumingOld
+		if f.manifest.Phase == wordpressReinstallCommitted || f.manifest.Phase == wordpressReinstallResumingNew {
+			phase = wordpressReinstallResumingNew
+		}
+		f.manifest.DBAccountLocked = false
+		f.manifest.RequiresAttention = false
+		err = f.save(phase)
 	}
 	if err == nil {
 		var result sql.Result
-		result, err = database.GetDB().ExecContext(ctx, `UPDATE websites SET status='active',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='backup_maintenance' AND domain=? AND web_root=? AND db_name=? AND db_user=?`, f.site.ID, f.site.Domain, f.site.WebRoot, f.site.DBName, f.site.DBUser)
+		result, err = database.GetDB().ExecContext(ctx, `UPDATE websites SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='backup_maintenance' AND domain=? AND web_root=? AND db_name=? AND db_user=?`, targetStatus, f.site.ID, f.site.Domain, f.site.WebRoot, f.site.DBName, f.site.DBUser)
 		if err == nil {
 			n, _ := result.RowsAffected()
 			if n != 1 {
@@ -648,12 +738,15 @@ func (f *siteBackupFreeze) thaw(ctx context.Context) error {
 				lockErr = siteBackupStopUser(cleanup, f.site)
 			}
 		}
-		writeErr := siteBackupWriteVHost(f.manifest.VHostPath, []byte(maintenance), 0640)
-		if writeErr == nil {
-			_, writeErr = siteBackupRestartOLS()
+		var writeErr error
+		if !paused {
+			writeErr = siteBackupWriteVHost(f.manifest.VHostPath, []byte(maintenance), 0640)
+			if writeErr == nil {
+				_, writeErr = siteBackupRestartOLS()
+			}
 		}
 		if writeErr == nil {
-			writeErr = siteBackupVerifyTraffic(cleanup, f.site, f.manifest.Marker, true)
+			writeErr = f.verifyBlockedTraffic(cleanup)
 		}
 		f.manifest.RequiresAttention = true
 		return errors.Join(err, intentErr, lockErr, writeErr)

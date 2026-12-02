@@ -381,3 +381,30 @@ func TestAuditQueuedNotificationExpiresBeforeDelivery(t *testing.T) {
 		t.Fatal("expired event was queued again")
 	}
 }
+
+func TestMaintenanceDefersAuditWorkerAndCanCloseItWhileWaiting(t *testing.T) {
+	for _, accept := range []bool{true, false} {
+		t.Run(fmt.Sprint(accept), func(t *testing.T) {
+			db := auditDatabase(t)
+			ready := make(chan struct{})
+			s := NewAuditServiceAfter(db, ready)
+			var sent atomic.Int32
+			s.SetNotifier(func(context.Context, Event) error { sent.Add(1); return nil })
+			event, err := s.Record(context.Background(), Event{Username: "admin", Event: "recovery_used", IP: "192.0.2.2"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if accept {
+				close(ready)
+				waitAuditStatus(t, db, event.ID, "sent")
+			}
+			s.Close()
+			if !accept {
+				waitAuditStatus(t, db, event.ID, "pending")
+				if sent.Load() != 0 {
+					t.Fatal("notification sent during maintenance")
+				}
+			}
+		})
+	}
+}

@@ -34,7 +34,7 @@ func probeSSHBackupConnection(ctx context.Context, settings models.RemoteBackupS
 	}
 	run := func(input []byte, name string, args ...string) ([]byte, error) {
 		cmd := remoteBackupProbeCommand(ctx, name, args...)
-		configureBackupCommandCancellation(cmd)
+		configureProcessGroupCancellation(cmd)
 		cmd.Stdin = bytes.NewReader(input)
 		if name == "sshpass" {
 			cmd.Env = append(os.Environ(), "SSHPASS="+settings.Password)

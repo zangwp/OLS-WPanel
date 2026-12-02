@@ -24,7 +24,8 @@ import (
 )
 
 // Upgrade defines the changes for a target version. SQL must be safe to repeat.
-// Func runs after SQL and can handle filesystem or other non-database changes.
+// Func runs after SQL and must only mutate SQLite. Register host and site
+// callbacks with RegisterUpgrade so maintenance verification can defer them.
 type Upgrade struct {
 	Version     string // Target version, such as "1.0.0".
 	Description string
@@ -32,10 +33,11 @@ type Upgrade struct {
 	Func        func() error
 }
 
-// registeredFuncs allows external migrations without an import cycle with executor.
-var registeredFuncs = map[string]func() error{}
+// Host hooks run in release order after acceptance. Their durable markers
+// permit retry, so each hook must tolerate a previously interrupted run.
+var registeredFuncs = map[string]func() error{"1.0.1": migratePluginConfigs}
 
-// RegisterUpgrade registers a function for a matching Version in upgrades.
+// RegisterUpgrade attaches a deferred-capable hook to a matching Version.
 func RegisterUpgrade(version string, fn func() error) {
 	registeredFuncs[version] = fn
 }
@@ -46,7 +48,6 @@ var upgrades = []Upgrade{
 	{
 		Version:     "1.0.1",
 		Description: "迁移 ols-wpanel-config.json 到 Web 目录外，轮换 API Key",
-		Func:        migratePluginConfigs,
 	},
 	{
 		Version:     "1.0.2",
@@ -1257,6 +1258,16 @@ func isBetaVersion(v string) bool {
 
 // RunUpgrades applies missing versioned migrations, skipping them for fresh installs.
 func RunUpgrades() error {
+	return runUpgrades(false)
+}
+
+// PrepareUpgrades applies database migrations for health checks and records
+// host hooks in the candidate database for execution after acceptance.
+func PrepareUpgrades() error {
+	return runUpgrades(true)
+}
+
+func runUpgrades(verification bool) error {
 	if DB == nil {
 		return fmt.Errorf("数据库未初始化")
 	}
@@ -1266,6 +1277,12 @@ func RunUpgrades() error {
 		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`); err != nil {
 		return fmt.Errorf("创建 schema_version 表失败: %w", err)
+	}
+
+	if !verification {
+		if err := finishPendingUpgradeHooks(); err != nil {
+			return err
+		}
 	}
 
 	var currentVersion string
@@ -1343,6 +1360,15 @@ func RunUpgrades() error {
 		fn := u.Func
 		if fn == nil {
 			fn = registeredFuncs[u.Version]
+			if verification && fn != nil {
+				if _, err := DB.Exec("CREATE TABLE IF NOT EXISTS pending_upgrade_hooks(version TEXT PRIMARY KEY)"); err != nil {
+					return err
+				}
+				if _, err := DB.Exec("INSERT OR IGNORE INTO pending_upgrade_hooks(version) VALUES(?)", u.Version); err != nil {
+					return err
+				}
+				fn = nil
+			}
 		}
 		if fn != nil {
 			if err := fn(); err != nil {
@@ -1360,7 +1386,7 @@ func RunUpgrades() error {
 	// Record the latest version for fresh installs so later startups skip upgrades.
 	var count int
 	if err := DB.QueryRow("SELECT COUNT(*) FROM schema_version").Scan(&count); err != nil {
-		log.Printf("[升级] 查询版本记录失败: %v", err)
+		return fmt.Errorf("查询版本记录失败: %w", err)
 	}
 	if count == 0 {
 		if _, err := DB.Exec("INSERT INTO schema_version (version) VALUES (?)", LatestVersion()); err != nil {
@@ -1369,4 +1395,32 @@ func RunUpgrades() error {
 	}
 
 	return nil
+}
+
+// A rollback restores its own SQLite snapshot, including its own pending hooks.
+func finishPendingUpgradeHooks() error {
+	var exists bool
+	if err := DB.QueryRow("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_upgrade_hooks')").Scan(&exists); err != nil || !exists {
+		return err
+	}
+	for {
+		var version string
+		err := DB.QueryRow("SELECT version FROM pending_upgrade_hooks ORDER BY rowid LIMIT 1").Scan(&version)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fn := registeredFuncs[version]
+		if fn == nil {
+			return fmt.Errorf("pending upgrade hook %s is unavailable", version)
+		}
+		if err := fn(); err != nil {
+			return fmt.Errorf("pending upgrade hook %s: %w", version, err)
+		}
+		if _, err := DB.Exec("DELETE FROM pending_upgrade_hooks WHERE version=?", version); err != nil {
+			return err
+		}
+	}
 }

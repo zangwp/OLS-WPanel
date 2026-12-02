@@ -111,6 +111,7 @@ func TestUpdateWatchdogIdentityAnchorsBackupExecutableAndProtectedPlan(t *testin
 		TargetVersion:  "v1.2.4",
 		BackupBinary:   backupBinary,
 		BackupSHA256:   backupSHA256,
+		BackupDB:       filepath.Join(root, "backups", "panel-db", "panel_20260922_010203.db"),
 		PlanPath:       planPath,
 		ReadyPath:      planPath + ".ready",
 		ReadyNonce:     strings.Repeat("b", 64),
@@ -128,8 +129,18 @@ func TestUpdateWatchdogIdentityAnchorsBackupExecutableAndProtectedPlan(t *testin
 	writePlan()
 
 	if _, err := validateUpdateWatchdogDistributionIdentity(cfg, configPath, planPath, backupBinary, backupBinary, spec); err != nil {
-		t.Fatalf("valid watchdog identity rejected: %v", err)
+		t.Fatalf("v2.2.8-style rollback plan rejected: %v", err)
 	}
+	plan.BackupDBSHA256 = strings.Repeat("a", 64)
+	if err := validateRollbackPlanFields(plan, cfg, spec); err == nil {
+		t.Fatal("digest-bound snapshot outside the private update directory was accepted")
+	}
+	plan.BackupDB = filepath.Join(dataDir, panelUpdateDBSnapshotPrefix+"123", panelUpdateDBSnapshotName)
+	if err := validateRollbackPlanFields(plan, cfg, spec); err != nil {
+		t.Fatalf("private update snapshot identity rejected: %v", err)
+	}
+	plan.BackupDBSHA256 = ""
+	plan.BackupDB = filepath.Join(root, "backups", "panel-db", "panel_20260922_010203.db")
 	if _, err := validateUpdateWatchdogDistributionIdentity(cfg, configPath, planPath, installedBinary, backupBinary, spec); err == nil || !strings.Contains(err.Error(), "executable") {
 		t.Fatalf("different watchdog executable accepted: %v", err)
 	}

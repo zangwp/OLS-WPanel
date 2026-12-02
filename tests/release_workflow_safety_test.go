@@ -6,6 +6,30 @@ import (
 	"testing"
 )
 
+func TestNativeBuildsRequireRealMountRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		workflow string
+		count    int
+	}{{"ci", 1}, {"release", 2}} {
+		source, err := os.ReadFile("../.github/workflows/" + tc.workflow + ".yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count := strings.Count(string(source), "run: bash tests/privileged_runtime.sh"); count != tc.count {
+			t.Fatalf("%s invokes privileged checks %d times, want %d", tc.workflow, count, tc.count)
+		}
+	}
+	script, err := os.ReadFile("privileged_runtime.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"unshare --mount --propagation private", "OLS_WPANEL_TEST_MOUNT=1", "--- PASS: TestSiteBackupDetachedMountRecoveryLinux "} {
+		if !strings.Contains(string(script), required) {
+			t.Fatalf("privileged check missing %q", required)
+		}
+	}
+}
+
 func TestManualReleaseTagIsBoundToExactCurrentMainCommit(t *testing.T) {
 	workflow, err := os.ReadFile("../.github/workflows/release.yml")
 	if err != nil {

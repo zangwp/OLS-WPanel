@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/models"
 )
@@ -37,12 +39,16 @@ func newSiteBackupManifest(site *models.Website, operation string) *models.SiteB
 	return &models.SiteBackupManifest{Version: siteBackupManifestVersion, SiteBackup: models.SiteBackup{ID: uuid.NewString(), SiteID: site.ID, CreatedAt: time.Now().UTC(), State: "incomplete", Consistency: "controlled_quiescence"}, Domain: site.Domain, Aliases: site.Aliases, WebRoot: site.WebRoot, SystemUser: site.SystemUser, DBName: site.DBName, DBUser: site.DBUser, TablePrefix: site.TablePrefix, Operation: operation, Phase: "created", Atomic: false}
 }
 
+func siteBackupHasOperationJournal(operation string) bool {
+	return operation == "restore" || operation == wordpressReinstallOperation
+}
+
 func createSiteBackupDirectory(site *models.Website, manifest *models.SiteBackupManifest) (string, error) {
 	root, err := siteBackupRoot(site)
 	if err != nil {
 		return "", err
 	}
-	if manifest.Operation == "restore" {
+	if siteBackupHasOperationJournal(manifest.Operation) {
 		root = filepath.Join(filepath.Dir(root), "site-operations")
 	}
 	if err = os.MkdirAll(root, 0700); err != nil {
@@ -52,6 +58,26 @@ func createSiteBackupDirectory(site *models.Website, manifest *models.SiteBackup
 		return "", err
 	}
 	dir := filepath.Join(root, manifest.ID)
+	if manifest.Operation == wordpressReinstallOperation {
+		// Publish a complete initial log. If interrupted before publication,
+		// staging never appears as an unknown recovery operation for the site.
+		staging, err := os.MkdirTemp(filepath.Dir(root), ".reinstall-journal-")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(staging)
+		incoming := filepath.Join(staging, manifest.ID)
+		if err = os.Mkdir(incoming, 0700); err != nil {
+			return "", err
+		}
+		if err = writeSiteBackupManifest(incoming, manifest); err != nil {
+			return "", err
+		}
+		if err = os.Rename(incoming, dir); err != nil {
+			return "", err
+		}
+		return dir, syncDirectory(root)
+	}
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return "", err
 	}
@@ -65,29 +91,75 @@ func createSiteBackupDirectory(site *models.Website, manifest *models.SiteBackup
 }
 
 func validateSiteBackupWPConfig(site *models.Website) error {
-	path := filepath.Join(site.WebRoot, "wp-config.php")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+	content, err := readWebsiteWPConfig(site)
+	if err != nil {
 		return errors.New("当前 wp-config.php 不安全或不能读取")
 	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return err
+	return validateSiteBackupWPConfigBinding(site, content)
+}
+
+var (
+	siteBackupWPDefine           = regexp.MustCompile(`(?i:\bdefine)\s*\(\s*(' *'|" *")\s*,`)
+	siteBackupWPLiteralArgument  = regexp.MustCompile(`^\s*(' *'|" *")\s*\)\s*;`)
+	siteBackupWPPrefixAssignment = regexp.MustCompile(`\$table_prefix\s*=`)
+	siteBackupWPPrefixLiteral    = regexp.MustCompile(`^\s*(' *'|" *")\s*;`)
+)
+
+func siteBackupWPStringConstant(content, active, name string) (string, bool) {
+	var literal string
+	found := false
+	for _, call := range siteBackupWPDefine.FindAllStringSubmatchIndex(active, -1) {
+		if content[call[2]+1:call[3]-1] != name {
+			continue
+		}
+		before := strings.TrimRight(active[:call[0]], " \t\r\n")
+		if found || strings.HasSuffix(before, "->") || strings.HasSuffix(before, "::") || strings.HasSuffix(before, "$") {
+			return "", false
+		}
+		value := siteBackupWPLiteralArgument.FindStringSubmatchIndex(active[call[1]:])
+		if len(value) != 4 {
+			return "", false
+		}
+		start, end := call[1]+value[2], call[1]+value[3]
+		literal = content[start:end]
+		found = true
 	}
-	prefix, ok := extractWPTablePrefix(string(content))
+	return literal, found
+}
+
+func siteBackupWPTablePrefix(content, active string) (string, bool) {
+	assignments := siteBackupWPPrefixAssignment.FindAllStringIndex(active, -1)
+	if len(assignments) != 1 {
+		return "", false
+	}
+	offset := assignments[0][1]
+	value := siteBackupWPPrefixLiteral.FindStringSubmatchIndex(active[offset:])
+	if len(value) != 4 {
+		return "", false
+	}
+	prefix := content[offset+value[2]+1 : offset+value[3]-1]
+	return prefix, IsValidWPTablePrefix(prefix)
+}
+
+func validateSiteBackupWPConfigBinding(site *models.Website, content []byte) error {
+	text := string(content)
+	active := siteSecurityPHPWithoutComments(text)
+	return validateSiteBackupWPLiteralBinding(site, text, active)
+}
+
+func validateSiteBackupWPLiteralBinding(site *models.Website, content, active string) error {
+	prefix, ok := siteBackupWPTablePrefix(content, active)
 	if !ok || prefix != site.TablePrefix {
 		return errors.New("wp-config.php 的实际表前缀与站点绑定不一致")
 	}
 	for name, want := range map[string]string{"DB_NAME": site.DBName, "DB_USER": site.DBUser} {
-		pattern := regexp.MustCompile(`(?m)define\s*\(\s*['"]` + name + `['"]\s*,\s*['"]([^'"\r\n]+)['"]\s*\)\s*;`)
-		matches := pattern.FindAllSubmatch(content, -1)
-		if len(matches) != 1 || string(matches[0][1]) != want {
+		value, valid := siteBackupWPStringConstant(content, active, name)
+		if !valid || value[1:len(value)-1] != want {
 			return errors.New("wp-config.php 的数据库绑定不符合受管站点要求")
 		}
 	}
-	pattern := regexp.MustCompile(`(?m)define\s*\(\s*['"]DB_HOST['"]\s*,\s*['"]([^'"\r\n]+)['"]\s*\)\s*;`)
-	matches := pattern.FindAllSubmatch(content, -1)
-	if len(matches) != 1 || (string(matches[0][1]) != "localhost" && string(matches[0][1]) != "127.0.0.1") {
+	host, valid := siteBackupWPStringConstant(content, active, "DB_HOST")
+	if !valid || (host[1:len(host)-1] != "localhost" && host[1:len(host)-1] != "127.0.0.1") {
 		return errors.New("整站备份仅支持本机独占数据库，不支持外部数据库")
 	}
 	return nil
@@ -212,7 +284,7 @@ func executeCreateSiteBackup(task *Task) (result TaskResult) {
 	if err = validateSiteBackupWPConfig(site); err != nil {
 		return taskFailure("当前数据库绑定核验失败", err)
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return TaskResult{Message: "本地 MariaDB 管理凭据不可用"}
 	}
@@ -517,7 +589,7 @@ func executeRestoreSiteBackup(task *Task) (result TaskResult) {
 	if err != nil {
 		return taskFailure("整站备份指纹核验失败", err)
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return TaskResult{Message: "本地 MariaDB 管理凭据不可用"}
 	}
@@ -608,10 +680,10 @@ func RecoverSiteBackupMaintenance(ctx context.Context, site *models.Website) err
 	if err != nil {
 		return err
 	}
-	if !safeSiteBackupRecoveryPhase(selected.Operation, selected.Phase) {
+	if selected.Operation != wordpressReinstallOperation && !safeSiteBackupRecoveryPhase(selected.Operation, selected.Phase) {
 		return fmt.Errorf("此恢复阶段 %s 无法证明双方状态一致；请人工核对文件安全副本 %s 和数据库安全副本 %s，网站继续维护", selected.Phase, selected.SafetyFiles, selected.SafetyDatabase)
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return errors.New("数据库管理凭据不可用")
 	}
@@ -621,6 +693,13 @@ func RecoverSiteBackupMaintenance(ctx context.Context, site *models.Website) err
 		return err
 	}
 	defer f.close()
+	if selected.Operation == wordpressReinstallOperation {
+		if err = recoverWordPressReinstall(ctx, f); err != nil {
+			return err
+		}
+		cleanupWordPressReinstall(current, selected, selectedDir)
+		return nil
+	}
 	if err = siteBackupUserStopped(ctx, current); err != nil {
 		return err
 	}
@@ -648,6 +727,9 @@ func safeSiteBackupRecoveryPhase(operation, phase string) bool {
 		return true
 	}
 	preMutation := map[string]bool{"freeze_intent": true, "traffic_blocked": true, "db_lock_intent": true, "freeze_failed": true, "frozen": true, "readonly_mount_intent": true, "frozen_readonly": true}
+	if operation == wordpressReinstallOperation {
+		return preMutation[phase] || phase == "safety_database_intent" || phase == wordpressReinstallSafetyVerified || phase == wordpressReinstallRolledBack || phase == wordpressReinstallCommitted || phase == wordpressReinstallResumingOld || phase == wordpressReinstallResumingNew
+	}
 	if operation == "create" {
 		return preMutation[phase] || phase == "building_artifacts"
 	}

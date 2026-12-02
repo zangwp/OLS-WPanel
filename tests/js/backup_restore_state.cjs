@@ -247,13 +247,17 @@ async function main() {
     });
     await f.model.recoverSiteMaintenance(f.site); assert.equal(f.model.maintenanceRecoveryStates[1].phase,'failed'); assert.equal(f.site.status,'backup_maintenance');
     assert.equal(f.model.restoreStates[1],oldState); assert.equal(f.toasts.length,0);
-    f.handler(async(url,opts)=>{
-      if(opts?.method==='POST'){f.site.status='active'; throw Error('response lost after thaw');}
-      if(url==='/backups/overview') return {success:true,data:{sites:[f.site],panel_db_backups:[]}};
-      return {success:true,data:{active:false}};
-    });
-    await f.model.recoverSiteMaintenance(f.site); assert.equal(f.model.maintenanceRecoveryStates[1].phase,'unknown'); assert(f.model.siteBusy(f.site),'lost recovery response remains locked even if cached site status changes');
-    await f.model.recheckMaintenanceRecovery(f.site); assert.equal(f.model.maintenanceRecoveryStates[1].phase,'checked'); assert(!f.model.siteBusy(f.site));
+    for (const recoveredStatus of ['active', 'paused']) {
+      f.site.status='backup_maintenance'; await f.model.fetchOverview();
+      f.handler(async(url,opts)=>{
+        if(opts?.method==='POST'){f.site.status=recoveredStatus; throw Error('response lost after thaw');}
+        if(url==='/backups/overview') return {success:true,data:{sites:[f.site],panel_db_backups:[]}};
+        return {success:true,data:{active:false}};
+      });
+      await f.model.recoverSiteMaintenance(f.site); assert.equal(f.model.maintenanceRecoveryStates[1].phase,'unknown'); assert(f.model.siteBusy(f.site),'lost recovery response remains locked even if cached site status changes');
+      await f.model.recheckMaintenanceRecovery(f.site); assert.equal(f.model.maintenanceRecoveryStates[1].phase,'checked'); assert(!f.model.siteBusy(f.site));
+      assert.equal(f.model.maintenanceRecoveryStates[1].message,'backups.recovery_access_'+recoveredStatus);
+    }
     assert.equal(f.model.restoreStates[1],oldState); assert.equal(f.toasts.length,0,'readonly active status never claims restore or recovery request success');
   }
   console.log('PASS backup restore state: existing single-item safety, complete whole-site sets, async tasks and guarded maintenance access recovery');

@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 )
 
 // BackupDatabase creates a consistent online backup with VACUUM INTO.
@@ -21,41 +23,35 @@ func backupDatabaseAt(backupDir string, now time.Time) (string, error) {
 	}
 
 	ts := now.Format("20060102_150405")
-	var backupPath string
+	file, err := os.CreateTemp(backupDir, ".panel-backup-*")
+	if err != nil {
+		return "", fmt.Errorf("创建备份临时文件失败: %w", err)
+	}
+	staged := file.Name()
+	defer os.Remove(staged)
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	if _, err := DB.Exec("VACUUM INTO ?", staged); err != nil {
+		return "", fmt.Errorf("VACUUM INTO 失败: %w", err)
+	}
+	if err := VerifyDBBackup(staged); err != nil {
+		return "", err
+	}
 	for collision := 0; collision < 10000; collision++ {
 		name := fmt.Sprintf("panel_%s.db", ts)
 		if collision > 0 {
 			name = fmt.Sprintf("panel_%s_%09d.db", ts, collision)
 		}
 		candidate := filepath.Join(backupDir, name)
-		// VACUUM INTO accepts an existing empty file. Reserve it exclusively so
-		// concurrent backups cannot overwrite or clean up another backup.
-		file, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if os.IsExist(err) {
+		if err := os.Link(staged, candidate); os.IsExist(err) {
 			continue
+		} else if err != nil {
+			return "", fmt.Errorf("发布备份文件失败: %w", err)
 		}
-		if err != nil {
-			return "", fmt.Errorf("创建备份文件失败: %w", err)
-		}
-		if err := file.Close(); err != nil {
-			_ = os.Remove(candidate)
-			return "", fmt.Errorf("关闭备份文件失败: %w", err)
-		}
-		backupPath = candidate
-		break
+		return candidate, nil
 	}
-	if backupPath == "" {
-		return "", fmt.Errorf("同一时间的备份文件过多，请稍后重试")
-	}
-
-	if _, err := DB.Exec("VACUUM INTO ?", backupPath); err != nil {
-		if removeErr := os.Remove(backupPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			return "", fmt.Errorf("VACUUM INTO 失败: %w; 清理本次备份失败: %v", err, removeErr)
-		}
-		return "", fmt.Errorf("VACUUM INTO 失败: %w", err)
-	}
-
-	return backupPath, nil
+	return "", fmt.Errorf("同一时间的备份文件过多，请稍后重试")
 }
 
 // DBBackupInfo describes a panel database backup file.
@@ -82,7 +78,7 @@ func ListDBBackups(backupDir string) ([]DBBackupInfo, error) {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}
 		// Backups created in the same second may include a suffix: panel_20260107_023000_000000001.db.
@@ -144,7 +140,7 @@ func RestoreDBBackupPath(backupDir, filename string) (string, error) {
 	}
 
 	fullPath := filepath.Join(backupDir, clean)
-	if _, err := os.Stat(fullPath); err != nil {
+	if info, err := os.Lstat(fullPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", fmt.Errorf("备份文件不存在")
 	}
 	return fullPath, nil
@@ -152,7 +148,26 @@ func RestoreDBBackupPath(backupDir, filename string) (string, error) {
 
 // VerifyDBBackup checks backup integrity with PRAGMA integrity_check.
 func VerifyDBBackup(backupPath string) error {
-	db, err := sql.Open("sqlite", backupPath)
+	return verifyDBBackup(backupPath, false)
+}
+
+func VerifyPanelDBBackup(backupPath string) error {
+	return verifyDBBackup(backupPath, true)
+}
+
+func openReadOnlyBackup(backupPath string) (*sql.DB, error) {
+	info, err := os.Lstat(backupPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, fmt.Errorf("备份必须为非空普通文件")
+	}
+	return sqlitefile.Open(backupPath, sqlitefile.ReadOnlyQuery)
+}
+
+func verifyDBBackup(backupPath string, requirePanelSchema bool) error {
+	db, err := openReadOnlyBackup(backupPath)
 	if err != nil {
 		return fmt.Errorf("打开备份文件失败: %w", err)
 	}
@@ -165,13 +180,27 @@ func VerifyDBBackup(backupPath string) error {
 	if result != "ok" {
 		return fmt.Errorf("备份文件损坏: %s", result)
 	}
+	if requirePanelSchema {
+		return verifyCorePanelTables(db)
+	}
+	return nil
+}
+
+func verifyCorePanelTables(db *sql.DB) error {
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('admin_users','websites','security_settings')`).Scan(&tables); err != nil {
+		return err
+	}
+	if tables != 3 {
+		return fmt.Errorf("备份缺少面板核心表")
+	}
 	return nil
 }
 
 // DBBackupSchemaVersion returns the recorded panel schema version. An empty
 // value is allowed for legacy databases that predate schema_version.
 func DBBackupSchemaVersion(backupPath string) (string, error) {
-	db, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+	db, err := openReadOnlyBackup(backupPath)
 	if err != nil {
 		return "", err
 	}

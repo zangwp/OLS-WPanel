@@ -126,10 +126,10 @@ func TestEnsurePHPRuntimeConfigFileAddsMissingKeys(t *testing.T) {
 			t.Fatalf("expected new static default %q to be added, got:\n%s", want, content)
 		}
 	}
-	if findIniValue(content, "opcache.memory_consumption") == "" {
+	if PHPIniValue(content, "opcache.memory_consumption") == "" {
 		t.Fatalf("expected opcache.memory_consumption to be added, got:\n%s", content)
 	}
-	if findIniValue(content, "opcache.max_accelerated_files") == "" {
+	if PHPIniValue(content, "opcache.max_accelerated_files") == "" {
 		t.Fatalf("expected opcache.max_accelerated_files to be added, got:\n%s", content)
 	}
 }
@@ -153,13 +153,13 @@ func TestEnsurePHPRuntimeConfigFileDoesNotOverwriteExistingOpcacheValues(t *test
 		t.Fatalf("read config: %v", err)
 	}
 	content := string(data)
-	if findIniValue(content, "opcache.memory_consumption") != "999" {
+	if PHPIniValue(content, "opcache.memory_consumption") != "999" {
 		t.Fatalf("expected admin-set opcache.memory_consumption to be preserved, got:\n%s", content)
 	}
-	if findIniValue(content, "opcache.max_accelerated_files") != "777" {
+	if PHPIniValue(content, "opcache.max_accelerated_files") != "777" {
 		t.Fatalf("expected admin-set opcache.max_accelerated_files to be preserved, got:\n%s", content)
 	}
-	if findIniValue(content, "expose_php") != "On" {
+	if PHPIniValue(content, "expose_php") != "On" {
 		t.Fatalf("expected admin-set expose_php to be preserved, got:\n%s", content)
 	}
 }
@@ -182,10 +182,10 @@ func TestEnsurePHPRuntimeConfigFileFreshInstallIncludesOpcacheDefaults(t *testin
 		t.Fatalf("read config: %v", err)
 	}
 	content := string(data)
-	if findIniValue(content, "max_input_vars") != "10000" {
+	if PHPIniValue(content, "max_input_vars") != "10000" {
 		t.Fatalf("expected fresh install to use the new max_input_vars default, got:\n%s", content)
 	}
-	if findIniValue(content, "opcache.memory_consumption") == "" {
+	if PHPIniValue(content, "opcache.memory_consumption") == "" {
 		t.Fatalf("expected fresh install to include opcache.memory_consumption, got:\n%s", content)
 	}
 }
@@ -252,5 +252,20 @@ func TestRenderOLSVHostFallsBackWhenMaxChildrenInvalid(t *testing.T) {
 		if !strings.Contains(rendered, "maxConns               10") || !strings.Contains(rendered, "PHP_LSAPI_CHILDREN=10") {
 			t.Fatalf("expected PHPMaxChildren=%d to fall back to 10, got:\n%s", bad, rendered)
 		}
+	}
+}
+
+func TestManagedPHPIniLastGlobalDirective(t *testing.T) {
+	content := "; memory_limit=8M\nmemory_limit=64M\nmemory_limit\t= \"128M\" ; retained\n[PATH=/app]\nmemory_limit=32M\n"
+	if got := PHPIniValue(content, "memory_limit"); got != "128M" {
+		t.Fatal(got)
+	}
+	updated := SetPHPIniValue(content, "memory_limit", "256M")
+	if PHPIniValue(updated, "memory_limit") != "256M" || !strings.Contains(updated, "; retained") || !strings.Contains(updated, "[PATH=/app]\nmemory_limit=32M") {
+		t.Fatal(updated)
+	}
+	added := ensureIniValue(updated, "max_input_vars", "10000")
+	if PHPIniValue(added, "max_input_vars") != "10000" || ensureIniValue(added, "max_input_vars", "2000") != added {
+		t.Fatal(added)
 	}
 }

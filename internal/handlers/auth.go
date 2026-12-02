@@ -102,7 +102,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			return
 		}
 	}
-	if _, err := h.Audit.Record(c.Request.Context(), h.securityEvent(c, req.Username, "login_success")); err != nil {
+	if _, err := h.Audit.Record(c.Request.Context(), requestAuditEvent(c, req.Username, "login_success")); err != nil {
 		log.Printf("account security: failed to record successful login: %v", err)
 		h.mfaError(c, nil)
 		return
@@ -129,7 +129,7 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	if h.Audit != nil {
 		username, _ := c.Get("session_username")
 		name, _ := username.(string)
-		if _, err := h.Audit.Record(c.Request.Context(), h.securityEvent(c, name, "logout")); err != nil {
+		if _, err := h.Audit.Record(c.Request.Context(), requestAuditEvent(c, name, "logout")); err != nil {
 			log.Printf("account security: logout audit unavailable: %v", err)
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse("Signed out; security audit is temporarily unavailable"))
 			return
@@ -146,7 +146,7 @@ func (h *AuthHandler) recordLoginFailure(c *gin.Context, username string) bool {
 		h.mfaError(c, nil)
 		return false
 	}
-	if _, err := h.Audit.Record(c.Request.Context(), h.securityEvent(c, username, "login_failure")); err != nil {
+	if _, err := h.Audit.Record(c.Request.Context(), requestAuditEvent(c, username, "login_failure")); err != nil {
 		log.Printf("account security: failed login audit unavailable: %v", err)
 		h.mfaError(c, nil)
 		return false

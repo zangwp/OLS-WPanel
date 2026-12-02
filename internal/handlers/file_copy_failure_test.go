@@ -13,7 +13,7 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/database"
 )
 
-func TestCrossSiteCopyPermissionFailurePreservesExistingDestination(t *testing.T) {
+func TestCrossSiteCopyRejectsMissingDestinationOwnerBeforeWriting(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		name := "new-destination"
 		if existing {
@@ -42,8 +42,7 @@ func TestCrossSiteCopyPermissionFailurePreservesExistingDestination(t *testing.T
 			if _, err := db.Exec(`UPDATE websites SET site_type='static',web_root=? WHERE id=1`, srcRoot); err != nil {
 				t.Fatal(err)
 			}
-			// An unavailable owner is a real permission-repair failure, reached
-			// after copying. No external chown command or hook is needed.
+			// Cross-site writes need the destination owner before publication.
 			if _, err := db.Exec(`INSERT INTO websites(id,name,domain,status,system_user,web_root,log_dir,db_name,db_user,lsphp_socket_path,ols_vhost_config_path,site_type)
 				VALUES(2,'destination','destination.example','active','',?,'','','','','','static')`, destRoot); err != nil {
 				t.Fatal(err)
@@ -61,7 +60,7 @@ func TestCrossSiteCopyPermissionFailurePreservesExistingDestination(t *testing.T
 			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 				t.Fatal(err)
 			}
-			if rec.Code != http.StatusInternalServerError || response.Success || !strings.Contains(response.Message, "目标权限修复失败") {
+			if rec.Code != http.StatusInternalServerError || response.Success || !strings.Contains(response.Message, "网站用户不可用") {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 			}
 			if data, err := os.ReadFile(filepath.Join(source, "new.txt")); err != nil || string(data) != "copied content" {
@@ -73,13 +72,11 @@ func TestCrossSiteCopyPermissionFailurePreservesExistingDestination(t *testing.T
 				}
 				return
 			}
-			for filename, want := range map[string]string{"original.txt": "unrelated original content", "new.txt": "copied content"} {
-				if data, err := os.ReadFile(filepath.Join(dest, filename)); err != nil || string(data) != want {
-					t.Fatalf("existing target content lost: %s=%q err=%v", filename, data, err)
-				}
+			if data, err := os.ReadFile(filepath.Join(dest, "original.txt")); err != nil || string(data) != "unrelated original content" {
+				t.Fatalf("existing target content changed: %q %v", data, err)
 			}
-			if !strings.Contains(response.Message, "目标已更新并保留") {
-				t.Fatalf("partial mutation must be reported: %s", response.Message)
+			if _, err := os.Stat(filepath.Join(dest, "new.txt")); !os.IsNotExist(err) {
+				t.Fatalf("copy published a file without a destination owner: %v", err)
 			}
 		})
 	}

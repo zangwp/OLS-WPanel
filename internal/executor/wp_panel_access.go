@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path"
@@ -222,35 +221,8 @@ func WPPanelAccessPluginMatches(site *models.Website, settings WPPanelAccessSett
 	if err != nil {
 		return false
 	}
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
-		return false
-	}
-	data, err := os.ReadFile(file)
-	return err == nil && string(data) == renderWPPanelAccessPlugin(site.ID, settings)
-}
-
-func wpPanelAccessReadSnapshot(file string, limit int64) ([]byte, bool, error) {
-	info, err := os.Lstat(file)
-	if os.IsNotExist(err) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, false, wpPanelAccessError("settings_unavailable")
-	}
-	f, err := os.Open(file)
-	if err != nil {
-		return nil, false, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) > limit {
-		return nil, false, wpPanelAccessError("settings_unavailable")
-	}
-	return data, true, nil
+	data, exists, err := readManagedSnapshot(site.WebRoot, file, 64<<10)
+	return err == nil && exists && string(data) == renderWPPanelAccessPlugin(site.ID, settings)
 }
 
 func wpPanelAccessWriteConfig(file string, data []byte) error {
@@ -293,19 +265,15 @@ func ApplyWPPanelAccessSettings(site *models.Website, settings WPPanelAccessSett
 	if err != nil {
 		return nil, err
 	}
-	muDir, err := managedWordPressPath(site.WebRoot, "wp-content", "mu-plugins")
-	if err != nil {
-		return nil, err
-	}
 	pluginPath, err := managedWordPressPath(site.WebRoot, "wp-content", "mu-plugins", wpPanelAccessPluginFile)
 	if err != nil {
 		return nil, err
 	}
-	oldConfig, configExists, err := wpPanelAccessReadSnapshot(configPath, 16<<10)
+	oldConfig, configExists, err := readManagedSnapshot(filepath.Dir(configPath), configPath, 16<<10)
 	if err != nil {
 		return nil, err
 	}
-	oldPlugin, pluginExists, err := wpPanelAccessReadSnapshot(pluginPath, 64<<10)
+	oldPlugin, pluginExists, err := readManagedSnapshot(site.WebRoot, pluginPath, 64<<10)
 	if err != nil {
 		return nil, err
 	}
@@ -321,19 +289,17 @@ func ApplyWPPanelAccessSettings(site *models.Website, settings WPPanelAccessSett
 			return nil, wpPanelAccessError("suffix_conflict")
 		}
 	}
-	if err := os.MkdirAll(muDir, 0755); err != nil {
-		return nil, err
-	}
-	if err := ChownSitePath(muDir, site.WebRoot, site.SystemUser); err != nil {
+	owner, err := ensureManagedMUDirectory(site.WebRoot, site.SystemUser)
+	if err != nil {
 		return nil, err
 	}
 	rollback := func() error {
 		var failures []error
 		if pluginExists {
-			if err := writeManagedPHPFile(site.WebRoot, pluginPath, oldPlugin, 0644); err != nil {
+			if err := publishManagedPHP(site.WebRoot, pluginPath, oldPlugin, 0644, owner); err != nil {
 				failures = append(failures, err)
 			}
-		} else if err := os.Remove(pluginPath); err != nil && !os.IsNotExist(err) {
+		} else if err := removeManagedPHPFile(site.WebRoot, pluginPath); err != nil && !os.IsNotExist(err) {
 			failures = append(failures, err)
 		}
 		if configExists {
@@ -353,14 +319,12 @@ func ApplyWPPanelAccessSettings(site *models.Website, settings WPPanelAccessSett
 	settings.Domain = site.Domain
 	settings.SiteIdentity = WPPanelAccessSiteIdentity(site)
 	if settings.SSOEnabled || settings.LoginSuffix != "" {
-		if err := writeManagedPHPFile(site.WebRoot, pluginPath, []byte(renderWPPanelAccessPlugin(site.ID, settings)), 0644); err != nil {
+		if err := publishManagedPHP(site.WebRoot, pluginPath, []byte(renderWPPanelAccessPlugin(site.ID, settings)), 0644, owner); err != nil {
 			return rollback, err
 		}
-		if err := ChownSitePath(pluginPath, site.WebRoot, site.SystemUser); err != nil {
-			return rollback, err
-		}
+
 	} else if pluginExists {
-		if err := os.Remove(pluginPath); err != nil {
+		if err := removeManagedPHPFile(site.WebRoot, pluginPath); err != nil {
 			return rollback, err
 		}
 	}

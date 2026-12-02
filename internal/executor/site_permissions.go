@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -139,20 +141,31 @@ func HardenSiteSensitivePermissions(domain, webRoot, systemUser string) error {
 	}
 
 	if webRoot != "" {
-		if _, err := executeCommand("chown", "-R", siteOwner(systemUser), webRoot); err != nil {
+		uid, gid, err := siteUserIDs(systemUser)
+		if err != nil {
 			return err
 		}
-		configPath := filepath.Join(webRoot, "wp-config.php")
-		if _, err := os.Stat(configPath); err == nil {
-			if err := os.Chmod(configPath, 0600); err != nil {
-				return err
+		root, err := openSitePermissionRoot(webRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if err := walkSitePermissionTree(root, func(name string, d fs.DirEntry, f *os.File) error {
+			if name == "wp-config.php" {
+				if err := f.Chmod(0600); err != nil {
+					return err
+				}
 			}
-			if _, err := executeCommand("chown", siteOwner(systemUser), configPath); err != nil {
-				return err
-			}
+			return f.Chown(uid, gid)
+		}); err != nil {
+			return err
 		}
 	}
 
+	return hardenSitePluginSecrets(domain, systemUser)
+}
+
+func hardenSitePluginSecrets(domain, systemUser string) error {
 	if domain != "" {
 		secretsDir := sitePluginSecretsDir(domain)
 		if _, err := os.Stat(secretsDir); err == nil {
@@ -513,64 +526,6 @@ func PreviewSiteFileLock(site *models.Website, mode string) (FileLockPreview, er
 	return preview, nil
 }
 
-func ChownSitePath(path, allowedRoot, systemUser string, guards ...func(string, bool) error) error {
-	path = filepath.Clean(strings.TrimSpace(path))
-	allowedRoot = filepath.Clean(strings.TrimSpace(allowedRoot))
-	systemUser = strings.TrimSpace(systemUser)
-	if path == "" || path == "." || path == string(filepath.Separator) {
-		return fmt.Errorf("path is unsafe")
-	}
-	if allowedRoot == "" || allowedRoot == "." || allowedRoot == string(filepath.Separator) {
-		return fmt.Errorf("allowed root is unsafe")
-	}
-	if !isPathWithinRoot(allowedRoot, path) {
-		return fmt.Errorf("path outside allowed root")
-	}
-	if systemUser == "" {
-		return fmt.Errorf("system user is empty")
-	}
-
-	u, err := user.Lookup(systemUser)
-	if err != nil {
-		return err
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return err
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return err
-	}
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		for _, guard := range guards {
-			if err := guard(path, false); err != nil {
-				return err
-			}
-		}
-		return os.Lchown(path, uid, gid)
-	}
-	return filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		for _, guard := range guards {
-			if err := guard(p, info.IsDir()); err != nil {
-				return err
-			}
-		}
-		// Lchown never follows a symlink that appears between Walk's Lstat and
-		// this mutation. This keeps a site user from redirecting a root-owned
-		// ownership repair outside the allowed site tree.
-		return os.Lchown(p, uid, gid)
-	})
-}
-
 func executeSetFileLock(task *Task) TaskResult {
 	payload, ok := task.Payload.(*SetFileLockPayload)
 	if !ok || payload.Site == nil {
@@ -676,10 +631,12 @@ func ApplySiteFileLockMode(site *models.Website, mode string) error {
 	if err != nil {
 		return err
 	}
-	webRoot, err := safeSiteWebRoot(site.WebRoot)
+	root, err := openSitePermissionRoot(site.WebRoot)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
+	webRoot := root.Name()
 	systemUser := strings.TrimSpace(site.SystemUser)
 	if systemUser == "" {
 		return fmt.Errorf("system user is empty")
@@ -692,10 +649,10 @@ func ApplySiteFileLockMode(site *models.Website, mode string) error {
 		return err
 	}
 
-	if err := rejectWPFileLockSymlinks(webRoot); err != nil {
+	if err := rejectRootedWPFileLockSymlinks(root); err != nil {
 		return err
 	}
-	if err := setWPFileModsLock(webRoot, true); err != nil {
+	if err := setWPFileModsLock(root, true); err != nil {
 		return err
 	}
 	writableDirs, err := FileLockWritableContentDirs(mode)
@@ -703,48 +660,42 @@ func ApplySiteFileLockMode(site *models.Website, mode string) error {
 		return err
 	}
 	for _, dir := range writableDirs {
-		if err := os.MkdirAll(filepath.Join(webRoot, "wp-content", dir), 0755); err != nil {
+		if err := root.MkdirAll(filepath.Join("wp-content", dir), 0755); err != nil {
 			return err
 		}
 	}
 
-	return filepath.WalkDir(webRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
+	return walkSitePermissionTree(root, func(name string, d fs.DirEntry, f *os.File) error {
+		path := filepath.Join(webRoot, name)
 		if wpFileLockPermissionWritablePath(mode, webRoot, path, d.IsDir()) {
-			return applyOwnerMode(path, uid, gid, modeForWritablePath(d))
+			return applyOpenedOwnerMode(f, uid, gid, modeForWritablePath(d))
 		}
 		mode := os.FileMode(0444)
 		if d.IsDir() {
 			mode = 0555
 		}
-		if filepath.Clean(path) == filepath.Join(webRoot, "wp-config.php") {
+		if name == "wp-config.php" {
 			mode = 0440
 		}
-		return applyOwnerMode(path, 0, gid, mode)
+		return applyOpenedOwnerMode(f, 0, gid, mode)
 	})
 }
 
-func rejectWPFileLockSymlinks(webRoot string) error {
-	for _, path := range []string{
-		filepath.Join(webRoot, "wp-config.php"),
-		filepath.Join(webRoot, ".user.ini"),
-		filepath.Join(webRoot, ".htaccess"),
-		filepath.Join(webRoot, "php.ini"),
-		filepath.Join(webRoot, "wordfence-waf.php"),
-		filepath.Join(webRoot, "wp-admin"),
-		filepath.Join(webRoot, "wp-includes"),
-		filepath.Join(webRoot, "wp-content"),
-		filepath.Join(webRoot, "wp-content", "plugins"),
-		filepath.Join(webRoot, "wp-content", "themes"),
-		filepath.Join(webRoot, "wp-content", "mu-plugins"),
+func rejectRootedWPFileLockSymlinks(root *os.Root) error {
+	for _, name := range []string{
+		"wp-config.php", ".user.ini", ".htaccess", "php.ini", "wordfence-waf.php",
+		"wp-admin", "wp-includes", "wp-content", "wp-content/plugins",
+		"wp-content/themes", "wp-content/mu-plugins",
 	} {
-		if err := rejectSymlinkPath(path); err != nil {
+		info, err := root.Lstat(filepath.FromSlash(name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s must not be a symlink", name)
 		}
 	}
 	return nil
@@ -760,35 +711,43 @@ func VerifySiteFileLockMode(site *models.Website, mode string) error {
 	if site.SiteType != "" && site.SiteType != "wordpress" {
 		return fmt.Errorf("only WordPress sites support file locking")
 	}
-	webRoot, err := safeSiteWebRoot(site.WebRoot)
+	root, err := openSitePermissionRoot(site.WebRoot)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
+	webRoot := root.Name()
 	mode, err = NormalizeFileLockMode(mode)
 	if err != nil || mode == FileLockModeLegacy {
 		return fmt.Errorf("invalid verifiable file lock mode")
 	}
-	if err := rejectWPFileLockSymlinks(webRoot); err != nil {
+	if err := rejectRootedWPFileLockSymlinks(root); err != nil {
 		return err
 	}
 	uid, gid, err := siteUserIDs(strings.TrimSpace(site.SystemUser))
 	if err != nil {
 		return err
 	}
-	if !wpConfigFileModsLocked(webRoot) {
+	config, err := readRootedWPConfig(root)
+	if err != nil {
+		return err
+	}
+	if classifyWPFileModsDefinition(string(config)) != wpFileModsLiteralTrue {
 		return fmt.Errorf("DISALLOW_FILE_MODS is not enabled")
 	}
-	return filepath.WalkDir(webRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if !d.IsDir() && !d.Type().IsRegular() {
 			return nil
 		}
-		info, err := os.Lstat(path)
+		name := filepath.FromSlash(path)
+		info, err := root.Lstat(name)
 		if err != nil {
 			return err
 		}
+		path = filepath.Join(webRoot, name)
 		wantUID, wantGID := 0, gid
 		wantMode := os.FileMode(0444)
 		if wpFileLockPermissionWritablePath(mode, webRoot, path, d.IsDir()) {
@@ -796,7 +755,7 @@ func VerifySiteFileLockMode(site *models.Website, mode string) error {
 			wantMode = modeForWritablePath(d)
 		} else if d.IsDir() {
 			wantMode = 0555
-		} else if filepath.Clean(path) == filepath.Join(webRoot, "wp-config.php") {
+		} else if name == "wp-config.php" {
 			wantMode = 0440
 		}
 		gotUID, gotGID, err := fileOwnerIDs(info)
@@ -814,33 +773,99 @@ func ApplySiteUnlockedPermissions(site *models.Website) error {
 	if site == nil {
 		return fmt.Errorf("site is nil")
 	}
-	webRoot, err := safeSiteWebRoot(site.WebRoot)
+	_, _, err := resetSiteFilePermissions(site, true)
+	return err
+}
+
+func RepairSiteFilePermissions(site *models.Website) (int, int, error) {
+	return resetSiteFilePermissions(site, false)
+}
+
+func resetSiteFilePermissions(site *models.Website, unlock bool) (int, int, error) {
+	root, err := openSitePermissionRoot(site.WebRoot)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
+	defer root.Close()
 	systemUser := strings.TrimSpace(site.SystemUser)
-	if systemUser == "" {
-		return fmt.Errorf("system user is empty")
-	}
-	if err := setWPFileModsLock(webRoot, false); err != nil {
-		return err
+	if err := ensureSitePrimaryGroup(systemUser); err != nil {
+		return 0, 0, err
 	}
 	uid, gid, err := siteUserIDs(systemUser)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	if err := filepath.WalkDir(webRoot, func(path string, d fs.DirEntry, err error) error {
+	if unlock {
+		if err := setWPFileModsLock(root, false); err != nil {
+			return 0, 0, err
+		}
+	}
+	var dirCount, fileCount int
+	if err := walkSitePermissionTree(root, func(name string, d fs.DirEntry, f *os.File) error {
+		mode := modeForWritablePath(d)
+		if name == "wp-config.php" {
+			mode = 0600
+		}
+		if err := applyOpenedOwnerMode(f, uid, gid, mode); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			dirCount++
+		} else {
+			fileCount++
+		}
+		return nil
+	}); err != nil {
+		return dirCount, fileCount, err
+	}
+	return dirCount, fileCount, hardenSitePluginSecrets(site.Domain, systemUser)
+}
+
+func walkSitePermissionTree(root *os.Root, apply func(string, fs.DirEntry, *os.File) error) error {
+	return fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		name := filepath.FromSlash(path)
+		if !d.IsDir() && !d.Type().IsRegular() {
+			if name == "wp-config.php" {
+				return fmt.Errorf("unexpected file type: %s", name)
+			}
 			return nil
 		}
-		return applyOwnerMode(path, uid, gid, modeForWritablePath(d))
-	}); err != nil {
-		return err
+		f, err := openSitePermissionFile(root, name, os.O_RDONLY)
+		if err != nil {
+			return err
+		}
+		return errors.Join(apply(name, d, f), f.Close())
+	})
+}
+
+func openSitePermissionRoot(webRoot string) (*os.Root, error) {
+	path, err := safeSiteWebRoot(webRoot)
+	if err != nil {
+		return nil, err
 	}
-	return HardenSiteSensitivePermissions(site.Domain, webRoot, systemUser)
+	if path != filepath.Clean(strings.TrimSpace(webRoot)) {
+		return nil, fmt.Errorf("website root contains symbolic links")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("web root is not a directory")
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		root.Close()
+		return nil, fmt.Errorf("web root changed while opening")
+	}
+	return root, nil
 }
 
 func safeSiteWebRoot(webRoot string) (string, error) {
@@ -882,6 +907,16 @@ func siteUserIDs(systemUser string) (int, int, error) {
 	return uid, gid, nil
 }
 
+// SiteFileOwnership resolves the site account once for operations that assign
+// ownership through file descriptors.
+func SiteFileOwnership(systemUser string) (func(*os.File) error, error) {
+	uid, gid, err := siteUserIDs(strings.TrimSpace(systemUser))
+	if err != nil {
+		return nil, err
+	}
+	return func(file *os.File) error { return file.Chown(uid, gid) }, nil
+}
+
 func modeForWritablePath(d fs.DirEntry) os.FileMode {
 	if d.IsDir() {
 		return 0755
@@ -894,6 +929,13 @@ func applyOwnerMode(path string, uid, gid int, mode os.FileMode) error {
 		return err
 	}
 	return os.Chmod(path, mode)
+}
+
+func applyOpenedOwnerMode(file *os.File, uid, gid int, mode os.FileMode) error {
+	if err := file.Chown(uid, gid); err != nil {
+		return err
+	}
+	return file.Chmod(mode)
 }
 
 func rejectSymlinkPath(path string) error {
@@ -910,9 +952,18 @@ func rejectSymlinkPath(path string) error {
 	return nil
 }
 
-func setWPFileModsLock(webRoot string, enabled bool) error {
-	configPath := filepath.Join(webRoot, "wp-config.php")
-	data, err := os.ReadFile(configPath)
+func setWPFileModsLock(root *os.Root, enabled bool) error {
+	const name = "wp-config.php"
+	file, err := openSitePermissionFile(root, name, os.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	data, err := readWPConfig(file)
 	if err != nil {
 		return err
 	}
@@ -924,15 +975,53 @@ func setWPFileModsLock(webRoot string, enabled bool) error {
 	if next == content {
 		return nil
 	}
-	info, err := os.Stat(configPath)
+	uid, gid, err := fileOwnerIDs(info)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath, []byte(next), info.Mode().Perm())
+	return PublishRootFile(root, name, true, func(staged *os.File) error {
+		if _, err := staged.WriteString(next); err != nil {
+			return err
+		}
+		return applyOpenedOwnerMode(staged, uid, gid, info.Mode().Perm())
+	}, func() error {
+		current, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, current) || info.Size() != current.Size() || !info.ModTime().Equal(current.ModTime()) || sitePermissionHasMultipleLinks(current) {
+			return fmt.Errorf("wp-config.php changed before file lock update")
+		}
+		return nil
+	})
+}
+
+func openSitePermissionFile(root *os.Root, name string, flags int) (*os.File, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() && (name == "wp-config.php" || !info.IsDir()) {
+		return nil, fmt.Errorf("unexpected file type: %s", name)
+	}
+	f, err := root.OpenFile(name, flags|sitePermissionOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		f.Close()
+		return nil, fmt.Errorf("file changed while opening: %s", name)
+	}
+	if opened.Mode().IsRegular() && sitePermissionHasMultipleLinks(opened) {
+		f.Close()
+		return nil, fmt.Errorf("refusing to change permissions of hard-linked file: %s", name)
+	}
+	return f, nil
 }
 
 func wpConfigHasUserFileModsLock(webRoot string) bool {
-	data, err := os.ReadFile(filepath.Join(webRoot, "wp-config.php"))
+	data, err := readSiteWPConfig(webRoot)
 	if err != nil {
 		return false
 	}
@@ -940,9 +1029,34 @@ func wpConfigHasUserFileModsLock(webRoot string) bool {
 	return classifyWPFileModsDefinition(content) != wpFileModsUndefined
 }
 
-func wpConfigFileModsLocked(webRoot string) bool {
-	data, err := os.ReadFile(filepath.Join(webRoot, "wp-config.php"))
-	return err == nil && classifyWPFileModsDefinition(string(data)) == wpFileModsLiteralTrue
+func readSiteWPConfig(webRoot string) ([]byte, error) {
+	root, err := openSitePermissionRoot(webRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readRootedWPConfig(root)
+}
+
+func readRootedWPConfig(root *os.Root) ([]byte, error) {
+	file, err := openSitePermissionFile(root, "wp-config.php", os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return readWPConfig(file)
+}
+
+func readWPConfig(file io.Reader) ([]byte, error) {
+	const maxBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("wp-config.php exceeds the maximum supported size")
+	}
+	return data, nil
 }
 
 func applyWPFileModsLockBlock(content string, enabled bool) (string, error) {

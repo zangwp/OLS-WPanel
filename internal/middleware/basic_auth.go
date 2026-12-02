@@ -52,8 +52,9 @@ func BasicAuth(checker *BasicAuthChecker) gin.HandlerFunc {
 			return
 		}
 
-		if user != cfg.BasicAuth.Username ||
-			bcrypt.CompareHashAndPassword([]byte(cfg.BasicAuth.PasswordHash), []byte(pass)) != nil {
+		credentials := cfg.BasicAuthCredentials()
+		if user != credentials.Username ||
+			bcrypt.CompareHashAndPassword([]byte(credentials.PasswordHash), []byte(pass)) != nil {
 			if checker.RecordAttempt != nil {
 				checker.RecordAttempt(ip, "basic_auth")
 			}

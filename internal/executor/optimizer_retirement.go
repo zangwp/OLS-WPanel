@@ -19,16 +19,16 @@ func RetireOptimizerOwned(ctx context.Context, cfg *config.Config, site *models.
 	if site == nil || site.SiteType != "wordpress" {
 		return "", errors.New("仅支持 WordPress 网站")
 	}
-	if site.FileLockEnabled {
-		return "", errors.New("请先在面板关闭文件保护，迁移完成后重新启用")
-	}
 	source, err := managedWordPressPath(site.WebRoot, "wp-content", "plugins", pluginDirName)
 	if err != nil {
 		return "", err
 	}
 	info, err := os.Lstat(source)
 	if os.IsNotExist(err) {
-		return "", nil
+		return "", revokeOptimizerAccess(ctx, site.ID)
+	}
+	if site.FileLockEnabled {
+		return "", errors.New("请先在面板关闭文件保护，迁移完成后重新启用")
 	}
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", errors.New("旧插件目录无效，未迁移")
@@ -66,6 +66,9 @@ func RetireOptimizerOwned(ctx context.Context, cfg *config.Config, site *models.
 			return "", errors.New("旧插件仍处于启用状态，未移动文件")
 		}
 	}
+	if err := revokeOptimizerAccess(ctx, site.ID); err != nil {
+		return "", err
+	}
 	// The archive is private, with a unique destination; never delete a website.
 	archiveDir := filepath.Join("/var/ols-wpanel/retired-plugins", fmt.Sprint(site.ID))
 	for _, parent := range []string{"/var", "/var/ols-wpanel", "/var/ols-wpanel/retired-plugins", archiveDir} {
@@ -82,9 +85,14 @@ func RetireOptimizerOwned(ctx context.Context, cfg *config.Config, site *models.
 	if err := os.Rename(source, archive); err != nil {
 		return "", fmt.Errorf("插件已停用，但归档失败；可从 WordPress 插件页删除旧插件: %w", err)
 	}
-	if _, err := database.GetDB().Exec(`UPDATE websites SET plugin_api_key='', ssl_export_enabled=0 WHERE id=?`, site.ID); err != nil {
-		return "", fmt.Errorf("插件已归档，但撤销旧插件权限失败: %w", err)
-	}
 	recordOperationLog("optimizer_retire", site.Domain, "success", "archived="+archive)
 	return archive, nil
+}
+
+func revokeOptimizerAccess(ctx context.Context, id int) error {
+	_, err := database.GetDB().ExecContext(ctx, `UPDATE websites SET plugin_api_key='', ssl_export_enabled=0 WHERE id=? AND site_type='wordpress'`, id)
+	if err != nil {
+		return fmt.Errorf("撤销旧插件权限失败: %w", err)
+	}
+	return nil
 }

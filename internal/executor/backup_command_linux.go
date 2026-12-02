@@ -10,10 +10,10 @@ import (
 	"time"
 )
 
-// configureBackupCommandCancellation makes CommandContext terminate the whole
+// configureProcessGroupCancellation makes CommandContext terminate the whole
 // process group. rsync/sshpass/tar may spawn children which otherwise outlive
 // the command selected by os/exec when the backup context is cancelled.
-func configureBackupCommandCancellation(cmd *exec.Cmd) {
+func configureProcessGroupCancellation(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}

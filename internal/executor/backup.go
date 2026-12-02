@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,8 +23,8 @@ import (
 const databaseBackupCommandTimeout = 6 * time.Hour
 
 var databaseBackupCommand = newDatabaseBackupCommand
-var restoreBackupPassword = readMariaDBPassword
-var databaseBackupPassword = readMariaDBPassword
+var restoreBackupPassword = config.MariaDBRootPassword
+var databaseBackupPassword = config.MariaDBRootPassword
 
 func executeCreateBackup(task *Task) TaskResult {
 	payload, ok := task.Payload.(*CreateBackupPayload)
@@ -434,7 +433,7 @@ func importDatabaseSQL(ctx context.Context, command databaseImportCommand, clien
 	}()
 	cmd := command(ctx, client, databaseImportClientArgs(identity.User, dbName)...)
 	cmd.Env = databaseImportEnvironment(password)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return TaskResult{Success: false, Message: fmt.Sprintf("创建导入管道失败: %v", err)}
@@ -1102,7 +1101,7 @@ func dumpDatabaseToGzipWithOptions(dbName, dbPass, filePath string, extraOptions
 }
 
 func streamDatabaseDumpToGzip(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, dst io.Writer) error {
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -1255,20 +1254,4 @@ func getSiteDomain(siteID int) string {
 	var domain string
 	database.GetDB().QueryRow("SELECT domain FROM websites WHERE id = ?", siteID).Scan(&domain)
 	return domain
-}
-
-func readMariaDBPassword() string {
-	data, err := os.ReadFile("/www/ols-wpanel/config.json")
-	if err != nil {
-		return ""
-	}
-	var cfg struct {
-		MariaDB struct {
-			RootPassword string `json:"root_password"`
-		} `json:"mariadb"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil || cfg.MariaDB.RootPassword == "" {
-		return ""
-	}
-	return cfg.MariaDB.RootPassword
 }

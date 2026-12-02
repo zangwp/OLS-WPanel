@@ -197,6 +197,82 @@ test('unknown restore status retains the job ID and blocks a second restore or b
     assert.equal(calls.length, count);
 });
 
+test('a lost restore response follows its own request through preparation and rollback', async () => {
+    const {pages, context, storage} = setup('backups');
+    const page = pages[1], notices = [];
+    context.crypto = require('node:crypto').webcrypto;
+    context.confirmModal = async () => true;
+    context.showToast = (message, type) => notices.push({message, type});
+    context.setTimeout = (fn, delay) => { if (delay === 2000) queueMicrotask(fn); return 1; };
+    let requestID, writes = 0, reads = 0;
+    const firstRead = deferred();
+    context.api = async (url, options) => {
+        if (url === '/settings/db-backup/restore') {
+            writes++;
+            requestID = options.body.request_id;
+            assert.match(requestID, /^[a-f0-9]{32}$/);
+            assert.equal(storage.get('olsWPanelDBRestoreID'), 'request:' + requestID);
+            throw new Error('Connection lost after dispatch');
+        }
+        assert.equal(url, '/settings/db-backup/restore-status');
+        reads++;
+        if (reads === 1) return firstRead.promise;
+        if (reads === 2) return {data:{status:'preparing'}};
+        return {data:{id:'new-restore', request_id:requestID, status:'rolled_back', message:'Restored the safety backup'}};
+    };
+    const restoring = page.doRestore('selected.db');
+    await settle();
+    assert.equal(page.restoring, true);
+    await page.doRestore('another.db');
+    await page.doBackup();
+    firstRead.resolve({data:{id:'previous-job', request_id:'another-request', status:'success'}});
+    await restoring;
+    assert.equal(writes, 1);
+    assert.equal(reads, 3);
+    assert.equal(page.restoring, false);
+    assert.equal(storage.has('olsWPanelDBRestoreID'), false);
+    assert.deepEqual(notices, [{message:'Restored the safety backup', type:'error'}]);
+});
+
+test('a superseded legacy restore does not claim another job or remove another tab’s tracking', async () => {
+    const {pages, context, storage} = setup('backups');
+    const page = pages[1], notices = [];
+    storage.set('yubWPanelDBRestoreID', 'old-job');
+    context.showToast = (message, type) => notices.push({message, type});
+    context.setTimeout = fn => { queueMicrotask(fn); return 1; };
+    let reads = 0;
+    context.api = async () => {
+        reads++;
+        if (reads === 1) {
+            storage.set('olsWPanelDBRestoreID', 'request:newer-request');
+            return {data:{id:'new-job', status:'running'}};
+        }
+        return {data:{id:'new-job', status:'success', message:'Other job succeeded'}};
+    };
+    await page.resumeRestore();
+    assert.equal(reads, 2);
+    assert.equal(page.restoring, false);
+    assert.equal(storage.has('yubWPanelDBRestoreID'), false);
+    assert.equal(storage.get('olsWPanelDBRestoreID'), 'request:newer-request');
+    assert.deepEqual(notices, [{message:'settings.panel_db_restore_result_unavailable', type:'error'}]);
+});
+
+test('a definitive restore rejection clears only its own tracking and shows the validation error', async () => {
+    const {pages, context, storage} = setup('backups');
+    const page = pages[1], notices = [];
+    context.crypto = require('node:crypto').webcrypto;
+    context.confirmModal = async () => true;
+    context.showToast = (message, type) => notices.push({message, type});
+    context.api = async url => {
+        assert.equal(url, '/settings/db-backup/restore');
+        throw Object.assign(new Error('Invalid backup'), {applicationRejected:true, status:400});
+    };
+    await page.doRestore('invalid.db');
+    assert.equal(page.restoring, false);
+    assert.equal(storage.has('olsWPanelDBRestoreID'), false);
+    assert.deepEqual(notices, [{message:'Invalid backup', type:'error'}]);
+});
+
 test('update confirmation prevents duplicate writes for both panel and system updates', async () => {
     for (const factory of ['versionCheck', 'systemUpdate']) {
         const {context} = setup();
@@ -260,4 +336,123 @@ test('lost update POST response preserves authoritative running state and blocks
     assert.equal(writes, 1); assert.equal(page.updateStatus.running, true); assert.equal(page.updating, true);
     assert.equal(page.updateStatus.stage, 'download_binary'); assert.equal(page.updateStatus.percent, 30);
     page.destroy();
+});
+
+test('panel update waits through restart and reloads only after the target process answers', async () => {
+    const {context} = setup(), page = context.versionCheck();
+    let reloads = 0, status = {stage:'idle',instance:'old',current_version:'v1'};
+    context.location = {reload(){reloads++;}};
+    context.api = async url => {
+        if(url === '/update/do') return {success:true,data:{target_version:'v2'}};
+        if (status instanceof Error) throw status;
+        return {success:true,data:status};
+    };
+    context.confirmModal = async () => true;
+    await page.fetchUpdateStatus(); page.latestVersion = 'v2';
+    await page.doUpdate();
+    status = {completed:true,target_version:'v2',stage:'completed',current_version:'v1',instance:'old'};
+    await page.fetchUpdateStatus();
+    assert.equal(page.updating,true); assert.equal(reloads,0);
+    status = new Error('503'); await page.fetchUpdateStatus(); assert.equal(reloads,0);
+    status = {stage:'idle',current_version:'v2',instance:'new'}; await page.fetchUpdateStatus();
+    assert.equal(reloads,1); assert.equal(page.pollTimer,null); assert.equal(page.updating,false);
+    page.destroy();
+});
+
+test('a second panel tab releases its controls on failure or rollback', async () => {
+    for (const outcome of ['failed','rollback']) {
+        const {context} = setup(), page = context.versionCheck();
+        let status = {running:true,target_version:'v2',current_version:'v1',instance:'old'};
+        context.api = async () => ({success:true,data:status});
+        await page.fetchUpdateStatus(); page.updating=true; page.startStatusPolling(false); await settle();
+        status = outcome==='failed' ? {running:false,error:'failed',instance:'old'} : {stage:'idle',current_version:'v1',instance:'restarted'};
+        await page.fetchUpdateStatus();
+        assert.equal(page.updating,false); assert.equal(page.pollTimer,null); assert.ok(page.updateError);
+        page.destroy();
+    }
+});
+
+test('unchanged idle replies before update start still time out', async () => {
+    const {context} = setup(), page = context.versionCheck();
+    page.updating=true; page.startStatusPolling(); await settle();
+    page.pollStartedAt=Date.now()-page.maxPollMs-1; await page.fetchUpdateStatus();
+    assert.equal(page.updating,false); assert.equal(page.pollTimer,null); assert.equal(page.updateError,'settings.update_status_timeout');
+    page.destroy();
+});
+
+test('first status after a restart recognizes a verified target even if the old process never replied', async () => {
+    const {context}=setup(), page=context.versionCheck(); let reloads=0;
+    context.location={reload(){reloads++}};
+    context.api=async()=>({success:true,data:{instance:'new',stage:'idle',current_version:'v2'}});
+    page.currentVersion='v1'; page.expectedVersion='v2'; page.updating=true; page.updateStarting=true;
+    await page.fetchUpdateStatus();
+    assert.equal(reloads,1); assert.equal(page.updating,false);
+});
+
+test('a refused update on an idle panel releases the update button', async () => {
+    const {context}=setup(), page=context.versionCheck();
+    context.confirmModal=async()=>true;
+    context.api=async url=>{
+        if(url==='/update/do') throw Object.assign(new Error('busy'),{status:409});
+        return {success:true,data:{stage:'idle',current_version:'v1',instance:'old'}};
+    };
+    await page.doUpdate(); await settle();
+    assert.equal(page.updating,false); assert.equal(page.pollTimer,null); assert.equal(page.updateError,'busy');
+});
+
+test('expired sessions verify the login page version before offering sign-in', async () => {
+    for (const version of ['v2','v1',null]) {
+        const {context}=setup(), page=context.versionCheck();
+        context.document.body={dataset:{panelPrefix:'/panel'}}; context.AbortSignal=AbortSignal;
+        page.updating=true; page.expectedVersion='v2';
+        context.api=async (_url, opts)=>{
+            assert.equal(opts.waitForPanelRestart,true); throw Object.assign(new Error('expired'),{status:401});
+        };
+        context.fetch=async(url,opts)=>{
+            assert.equal(url,'/panel/login'); assert.equal(opts.cache,'no-store'); assert.equal(opts.credentials,'same-origin');
+            return {ok:true,headers:{get:name=>name==='content-type'?'text/html':version}};
+        };
+        await page.fetchUpdateStatus();
+        assert.equal(page.updating,false); assert.equal(page.loginRequired,true);
+        assert.equal(page.updateStatus.completed,version==='v2');
+        if(version==='v2') assert.equal(page.currentVersion,version);
+        else assert.ok(page.updateError);
+    }
+});
+
+test('a rejected update waits for the in-flight status read before unlocking', async () => {
+    const {context}=setup(), page=context.versionCheck(),pending=deferred();
+    context.confirmModal=async()=>true;
+    context.api=async url=>{
+        if(url==='/update/do') throw Object.assign(new Error('already running'),{status:409});
+        return pending.promise;
+    };
+    const action=page.doUpdate(); await settle();
+    assert.equal(page.updating,true);
+    pending.resolve({success:true,data:{running:true,stage:'download_binary',target_version:'v2'}});
+    await action; assert.equal(page.updating,true); assert.ok(page.pollTimer); page.destroy();
+});
+
+test('explicit server rejection before an update starts releases controls', async () => {
+    const {context}=setup(), page=context.versionCheck();
+    context.confirmModal=async()=>true;
+    context.api=async url=>{
+        if(url==='/update/do') throw Object.assign(new Error('maintenance'),{status:500,applicationRejected:true});
+        return {success:true,data:{stage:'idle',running:false}};
+    };
+    await page.doUpdate(); assert.equal(page.updating,false); assert.equal(page.updateError,'maintenance');
+});
+
+test('a stale idle response cannot unlock an update already started by another tab', async () => {
+    const {context}=setup(), page=context.versionCheck(), pending=deferred(); let reads=0;
+    context.confirmModal=async()=>true;
+    context.api=async url=>{
+        if(url==='/update/do') throw Object.assign(new Error('already running'),{status:409});
+        reads++;
+        return reads===1 ? pending.promise : {success:true,data:{running:true,stage:'download_binary'}};
+    };
+    const action=page.doUpdate(); await settle();
+    pending.resolve({success:true,data:{running:false,stage:'idle'}});
+    await action;
+    assert.equal(reads,2); assert.ok(page.pollTimer); assert.equal(page.updating,true); page.destroy();
 });

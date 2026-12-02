@@ -425,7 +425,7 @@ func defaultWPCoreInstalledVersions(ctx context.Context) (string, string, error)
 	if err != nil {
 		return "", "", err
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	mysql, err := validateInventoryBinary(wpCoreMySQLPath, "/usr/bin", 0, 0)
 	if err != nil || password == "" {
 		return "", "", errors.New("database version unavailable")

@@ -59,32 +59,96 @@ func HasSiteBackupArtifacts(ctx context.Context, site *models.Website) (bool, er
 	if err != nil {
 		return false, err
 	}
-	for _, dir := range []string{root, filepath.Join(filepath.Dir(root), "site-operations")} {
-		if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+	if _, err = os.Lstat(root); err == nil {
+		if err = verifySiteBackupParentDirectories(root); err != nil {
 			return false, err
 		}
-		info, err := os.Lstat(dir)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return false, errors.New("整站备份目录不是安全的真实目录")
-		}
-		if err = verifySiteBackupParentDirectories(dir); err != nil {
-			return false, err
-		}
-		entries, err := os.ReadDir(dir)
+		entries, err := os.ReadDir(root)
 		if err != nil {
 			return false, err
 		}
 		if len(entries) != 0 {
 			return true, nil
 		}
+	} else if !os.IsNotExist(err) {
+		return false, err
 	}
-	return false, nil
+	count, err := CountSiteBackupRecoveryRecords(ctx, site)
+	return count != 0, err
+}
+
+func CountSiteBackupRecoveryRecords(ctx context.Context, site *models.Website) (int, error) {
+	return inspectSiteBackupRecoveryRecords(ctx, site, false)
+}
+
+// Call cleanup only while holding this site's operation lock. Read-only usage
+// checks ignore proven temporary records but do not delete anything.
+func inspectSiteBackupRecoveryRecords(ctx context.Context, site *models.Website, cleanup bool) (int, error) {
+	root, err := siteBackupRoot(site)
+	if err != nil {
+		return 0, err
+	}
+	if err = ctx.Err(); err != nil {
+		return 0, err
+	}
+	dir := filepath.Join(filepath.Dir(root), "site-operations")
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !info.IsDir() {
+		return 0, errors.New("整站恢复目录不是安全的真实目录")
+	}
+	if err = verifySiteBackupParentDirectories(dir); err != nil {
+		return 0, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
+		entryDir := filepath.Join(dir, entry.Name())
+		if !entry.IsDir() || !validSiteBackupID(entry.Name()) {
+			count++
+			continue
+		}
+		manifest, readErr := readSiteBackupManifestAt(site, entryDir, entry.Name())
+		if readErr != nil || !wordPressReinstallRecordCanBeDiscarded(ctx, site, manifest) {
+			count++
+			continue
+		}
+		if cleanup {
+			if err = removeWordPressReinstallArtifacts(site, manifest, entryDir); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return count, nil
+}
+
+func wordPressReinstallRecordCanBeDiscarded(ctx context.Context, site *models.Website, manifest *models.SiteBackupManifest) bool {
+	if manifest.Operation != wordpressReinstallOperation || manifest.SiteID != site.ID || manifest.Domain != site.Domain ||
+		manifest.WebRoot != site.WebRoot || manifest.SystemUser != site.SystemUser || manifest.DBName != site.DBName || manifest.DBUser != site.DBUser ||
+		manifest.ReadOnlyMount || manifest.DBAccountLocked || manifest.RequiresAttention {
+		return false
+	}
+	switch manifest.Phase {
+	case "created", "freeze_intent", wordpressReinstallResumingOld, wordpressReinstallResumingNew:
+	default:
+		return false
+	}
+	var status string
+	return databaseStatusForSite(ctx, site.ID, &status) == nil && databaseRestoreStatusAllowed(models.WebsiteStatus(status))
 }
 
 func verifySiteBackupParentDirectories(dir string) error {
@@ -161,10 +225,10 @@ func readSiteBackupMaintenanceOwner(ctx context.Context, site *models.Website) (
 	if err = json.NewDecoder(io.LimitReader(file, 4096)).Decode(&owner); err != nil {
 		return nil, "", err
 	}
-	if owner.Version != siteBackupManifestVersion || owner.SiteID != site.ID || !validSiteBackupID(owner.ID) || !validSiteBackupID(owner.Marker) || (owner.Operation != "create" && owner.Operation != "restore") {
+	if owner.Version != siteBackupManifestVersion || owner.SiteID != site.ID || !validSiteBackupID(owner.ID) || !validSiteBackupID(owner.Marker) || (owner.Operation != "create" && !siteBackupHasOperationJournal(owner.Operation)) {
 		return nil, "", errors.New("维护归属指针不属于本轮受管操作")
 	}
-	if owner.Operation == "restore" {
+	if siteBackupHasOperationJournal(owner.Operation) {
 		root = filepath.Join(parent, "site-operations")
 	}
 	dir := filepath.Join(root, owner.ID)
@@ -224,34 +288,39 @@ func readSiteBackupManifest(ctx context.Context, site *models.Website, id string
 	if err != nil {
 		return nil, "", err
 	}
-	if err = verifySiteBackupParentDirectories(dir); err != nil {
-		return nil, "", err
+	manifest, err := readSiteBackupManifestAt(site, dir, id)
+	return manifest, dir, err
+}
+
+func readSiteBackupManifestAt(site *models.Website, dir, id string) (*models.SiteBackupManifest, error) {
+	if err := verifySiteBackupParentDirectories(dir); err != nil {
+		return nil, err
 	}
-	if err = verifyFileRestorePrivateDirectory(dir); err != nil {
-		return nil, "", err
+	if err := verifyFileRestorePrivateDirectory(dir); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, "manifest.json")
 	before, err := os.Lstat(path)
 	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > 1<<20 {
-		return nil, "", errors.New("整站备份清单缺失或不安全")
+		return nil, errors.New("整站备份清单缺失或不安全")
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	defer f.Close()
 	after, err := f.Stat()
 	if err != nil || !os.SameFile(before, after) {
-		return nil, "", errors.New("整站备份清单身份变化")
+		return nil, errors.New("整站备份清单身份变化")
 	}
 	var manifest models.SiteBackupManifest
 	if err = json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&manifest); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if manifest.Version != siteBackupManifestVersion || manifest.ID != id || manifest.SiteID != site.ID || manifest.Domain != site.Domain || manifest.Atomic {
-		return nil, "", errors.New("整站备份不属于当前网站或清单版本不受支持")
+		return nil, errors.New("整站备份不属于当前网站或清单版本不受支持")
 	}
-	return &manifest, dir, nil
+	return &manifest, nil
 }
 
 func ListSiteBackups(ctx context.Context, site *models.Website) ([]models.SiteBackup, error) {

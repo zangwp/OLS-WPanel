@@ -79,9 +79,15 @@ func InitAuditSchema(db *sql.DB) error {
 // One worker and a fixed queue bound memory and concurrent outbound sends.
 // Call Close before closing the database during graceful shutdown.
 func NewAuditService(db *sql.DB) *AuditService {
+	return NewAuditServiceAfter(db, nil)
+}
+
+// NewAuditServiceAfter defers cleanup and notifications until the daemon accepts
+// work. A nil channel starts the worker immediately.
+func NewAuditServiceAfter(db *sql.DB, ready <-chan struct{}) *AuditService {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AuditService{db: db, queue: make(chan Event, 32), inFlight: make(map[string]bool), ctx: ctx, cancel: cancel, done: make(chan struct{}), now: time.Now}
-	go s.worker()
+	go s.worker(ready)
 	return s
 }
 
@@ -353,8 +359,15 @@ func (s *AuditService) DispatchPending(ctx context.Context) error {
 	return nil
 }
 
-func (s *AuditService) worker() {
+func (s *AuditService) worker(ready <-chan struct{}) {
 	defer close(s.done)
+	if ready != nil {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ready:
+		}
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	var cleanup housekeeping.Cleanup

@@ -196,6 +196,11 @@ func validateRollbackPlanFields(plan rollbackPlan, cfg *config.Config, spec upda
 	if !validSHA256Hex(plan.BackupSHA256) {
 		return fmt.Errorf("rollback plan binary digest is invalid")
 	}
+	// Older watchdogs do not write a database digest. The candidate process
+	// must still recognize a plan written by its currently installed predecessor.
+	if plan.BackupDBSHA256 != "" && (!validSHA256Hex(plan.BackupDBSHA256) || !panelUpdateDBSnapshotPathValid(spec.DataDir, plan.BackupDB)) {
+		return fmt.Errorf("rollback plan database snapshot identity is invalid")
+	}
 	if !isCanonicalStableTag(plan.CurrentVersion) || !isCanonicalStableTag(plan.TargetVersion) {
 		return fmt.Errorf("rollback plan version identity is invalid")
 	}

@@ -242,10 +242,16 @@ func olsAssertLockedSiteRuntime(t *testing.T, site *models.Website, baseline map
 // the lock's strict owner/mode policy and the original content hashes.
 func olsLockedRuntimeSnapshot(t *testing.T, site *models.Website, running bool) map[string]olsLockedRuntimeEntry {
 	t.Helper()
-	if err := rejectWPFileLockSymlinks(site.WebRoot); err != nil {
+	root, err := openSitePermissionRoot(site.WebRoot)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !wpConfigFileModsLocked(site.WebRoot) {
+	defer root.Close()
+	if err := rejectRootedWPFileLockSymlinks(root); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readRootedWPConfig(root)
+	if err != nil || classifyWPFileModsDefinition(string(cfg)) != wpFileModsLiteralTrue {
 		t.Fatal("locked website lost DISALLOW_FILE_MODS")
 	}
 	uid, gid, err := siteUserIDs(site.SystemUser)

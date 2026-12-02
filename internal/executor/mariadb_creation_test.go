@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -40,8 +41,8 @@ func TestMariaDBCreationProcessHelper(t *testing.T) {
 func setupMariaDBCreationProcess(t *testing.T) (*config.Config, string) {
 	t.Helper()
 	old := runMariaDBManagementCommand
-	runMariaDBManagementCommand = func(_ string, args ...string) *exec.Cmd {
-		return exec.Command(os.Args[0], append([]string{"-test.run=^TestMariaDBCreationProcessHelper$", "--"}, args...)...)
+	runMariaDBManagementCommand = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestMariaDBCreationProcessHelper$", "--"}, args...)...)
 	}
 	t.Cleanup(func() { runMariaDBManagementCommand = old })
 	t.Setenv("OLS_DB_CREATION_HELPER", "1")
@@ -80,7 +81,7 @@ func TestMariaDBCreationKeepsPasswordOutOfArgvAndPreservesLiteralInput(t *testin
 				t.Fatal(err)
 			}
 			receipts := readMariaDBCreationReceipts(t, output)
-			if len(receipts) != 5 {
+			if len(receipts) != 3 {
 				t.Fatalf("database/user/grant steps changed: %d", len(receipts))
 			}
 			for _, receipt := range receipts {
@@ -90,10 +91,10 @@ func TestMariaDBCreationKeepsPasswordOutOfArgvAndPreservesLiteralInput(t *testin
 				}
 			}
 			want := "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\nCREATE USER 'site_user'@'localhost' IDENTIFIED BY '" + strings.ReplaceAll(password, "'", "''") + "';\n"
-			if receipts[2].Input != want || !reflect.DeepEqual(receipts[2].Args, databaseImportClientArgs("root")) {
-				t.Fatalf("password literal/client protection changed: %#v", receipts[2])
+			if receipts[1].Input != want || !reflect.DeepEqual(receipts[1].Args, databaseImportClientArgs("root")) {
+				t.Fatalf("password literal/client protection changed: %#v", receipts[1])
 			}
-			if !strings.Contains(strings.Join(receipts[3].Args, " "), "GRANT ALL PRIVILEGES ON `site\\_db`.* TO 'site_user'@'localhost'") {
+			if strings.Contains(strings.Join(receipts[0].Args, " "), "IF NOT EXISTS") || !strings.Contains(strings.Join(receipts[2].Args, " "), "GRANT ALL PRIVILEGES ON `site\\_db`.* TO 'site_user'@'localhost'") {
 				t.Fatal("selected schema grant changed")
 			}
 		})
@@ -117,8 +118,12 @@ func TestMariaDBCreationFailureDoesNotExposeCredentialSQL(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), password) || strings.Contains(err.Error(), "IDENTIFIED BY") || strings.Contains(err.Error(), "CREATE USER") {
 				t.Fatalf("creation failure was hidden or exposed SQL: %v", err)
 			}
-			if len(readMariaDBCreationReceipts(t, output)) != wantCommands {
+			receipts := readMariaDBCreationReceipts(t, output)
+			if len(receipts) != wantCommands {
 				t.Fatal("creation continued after a failed account statement")
+			}
+			if !migration && !strings.Contains(strings.Join(receipts[2].Args, " "), "DROP DATABASE IF EXISTS `site_db`") {
+				t.Fatal("failed account creation must roll back only the new schema")
 			}
 		})
 	}

@@ -41,6 +41,8 @@ const (
 	autoUpdateFailureCooldown   = 24 * time.Hour
 	panelBinaryBackupKeep       = 5
 	panelDBBackupKeep           = 7
+	panelUpdateDBSnapshotPrefix = ".panel-update-db-"
+	panelUpdateDBSnapshotName   = "panel.db"
 	panelBinaryPreflightTimeout = 20 * time.Second
 	watchdogReadyTimeout        = 20 * time.Second
 	panelRollbackStopTimeout    = 15 * time.Second
@@ -50,6 +52,7 @@ const (
 )
 
 type PanelUpdateStatus struct {
+	TargetVersion   string    `json:"target_version,omitempty"`
 	Running         bool      `json:"running"`
 	Completed       bool      `json:"completed"`
 	Stage           string    `json:"stage"`
@@ -73,18 +76,20 @@ type PanelUpdateOptions struct {
 }
 
 type rollbackPlan struct {
-	CurrentVersion string `json:"current_version"`
-	TargetVersion  string `json:"target_version"`
-	BackupBinary   string `json:"backup_binary"`
-	BackupSHA256   string `json:"backup_sha256"`
-	BackupDB       string `json:"backup_db"`
-	PlanPath       string `json:"plan_path"`
-	ReadyPath      string `json:"ready_path"`
-	ReadyNonce     string `json:"ready_nonce"`
-	ConfigPath     string `json:"config_path"`
-	HealthURL      string `json:"health_url"`
-	CreatedAt      string `json:"created_at"`
-	Trigger        string `json:"trigger"`
+	CurrentVersion  string `json:"current_version"`
+	TargetVersion   string `json:"target_version"`
+	BackupBinary    string `json:"backup_binary"`
+	BackupSHA256    string `json:"backup_sha256"`
+	BackupDB        string `json:"backup_db"`
+	BackupDBSHA256  string `json:"backup_db_sha256,omitempty"`
+	RollbackStarted bool   `json:"rollback_started,omitempty"`
+	PlanPath        string `json:"plan_path"`
+	ReadyPath       string `json:"ready_path"`
+	ReadyNonce      string `json:"ready_nonce"`
+	ConfigPath      string `json:"config_path"`
+	HealthURL       string `json:"health_url"`
+	CreatedAt       string `json:"created_at"`
+	Trigger         string `json:"trigger"`
 }
 
 type autoUpdateSettings struct {
@@ -139,11 +144,22 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 	watchdogPlanPath := ""
 	watchdogPlanTransferred := false
 	watchdogPlanPreserve := false
+	pinnedDBPath := ""
 	defer func() {
-		cleanupUntransferredRollbackPlan(watchdogPlanPath, watchdogPlanTransferred, watchdogPlanPreserve)
+		if cleanupUntransferredRollbackPlan(watchdogPlanPath, watchdogPlanTransferred, watchdogPlanPreserve) && pinnedDBPath != "" {
+			removePanelUpdateDBSnapshot(opts.Config.Panel.DataDir, pinnedDBPath)
+		}
 	}()
-	if opts.Config != nil && ReconcilePanelDBRestoreStatus(opts.Config).Status == "running" {
-		return nil, fmt.Errorf("面板数据库正在恢复，请稍后再更新")
+	if PendingPanelInstallRepairPath(opts.Config) != "" {
+		return nil, errPanelDatabaseBusy
+	}
+	if opts.Config != nil && PendingPanelDBRestorePath(opts.Config) != "" {
+		return nil, fmt.Errorf("面板数据库恢复正在执行或等待人工处理，暂不能更新")
+	}
+	if opts.UseWatchdog && opts.Config != nil {
+		if err := checkNoPendingRollbackPlan(rollbackPlanPath(opts.Config)); err != nil {
+			return nil, err
+		}
 	}
 
 	resetPanelUpdateStatus()
@@ -171,6 +187,9 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		return nil, panelUpdateFail(trigger, latest.TagName, "compare_version", "已经是最新版本")
 	}
 
+	panelUpdateStatusMu.Lock()
+	currentPanelUpdateStatus.TargetVersion = latest.TagName
+	panelUpdateStatusMu.Unlock()
 	setPanelUpdateStep("resolve_assets", "正在准备更新文件...", 10)
 	assetName, err := panelReleaseAssetName(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
@@ -237,8 +256,15 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		}
 	}
 	setPanelUpdateStep("disk_check", "正在检查磁盘空间...", 84)
-	if err := checkUpdateDiskSpace(newBinary, opts.Config); err != nil {
+	if err := checkUpdateDiskSpace(newBinary, opts.Config, opts.UseWatchdog); err != nil {
 		return nil, panelUpdateFail(trigger, latest.TagName, "disk_check", err.Error())
+	}
+	if opts.Config != nil {
+		releaseDB, err := lockPanelDatabase(opts.Config, syscall.LOCK_EX)
+		if err != nil {
+			return nil, panelUpdateFail(trigger, latest.TagName, "backup_database", err.Error())
+		}
+		defer releaseDB()
 	}
 
 	setPanelUpdateStep("backup", "正在备份当前版本...", 88)
@@ -251,17 +277,21 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		return nil, panelUpdateFail(trigger, latest.TagName, "backup_binary", "计算旧版本备份摘要失败: "+err.Error())
 	}
 
-	backupDB := ""
+	var backupDB, backupDBSHA256 string
 	if opts.Config != nil {
 		backupDir := filepath.Join(opts.Config.Panel.BackupDir, "panel-db")
 		path, err := database.BackupDatabase(backupDir)
 		if err != nil {
 			return nil, panelUpdateFail(trigger, latest.TagName, "backup_database", "备份面板数据库失败: "+err.Error())
 		}
-		if err := database.VerifyDBBackup(path); err != nil {
-			return nil, panelUpdateFail(trigger, latest.TagName, "backup_database", "数据库备份校验失败: "+err.Error())
-		}
 		backupDB = path
+		if opts.UseWatchdog {
+			pinnedDBPath, backupDBSHA256, err = pinPanelUpdateDBSnapshot(opts.Config.Panel.DataDir, path)
+			if err != nil {
+				return nil, panelUpdateFail(trigger, latest.TagName, "backup_database", "准备专用数据库回滚快照失败: "+err.Error())
+			}
+			backupDB = pinnedDBPath
+		}
 	}
 
 	plan := rollbackPlan{
@@ -270,6 +300,7 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		BackupBinary:   backupPath,
 		BackupSHA256:   backupSHA256,
 		BackupDB:       backupDB,
+		BackupDBSHA256: backupDBSHA256,
 		ConfigPath:     opts.ConfigPath,
 		HealthURL:      healthURL(opts.Config),
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
@@ -298,6 +329,7 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		if panelFileReplacementCommitted(err) {
 			preservePlan, recoveryErr := recoverBinaryAfterCommittedReplaceFailure(backupPath, err, replaceInstalledPanelBinary)
 			watchdogPlanPreserve = preservePlan
+			restarting = preservePlan
 			return nil, panelUpdateFail(trigger, latest.TagName, "replace_binary", recoveryErr.Error())
 		}
 		return nil, panelUpdateFail(trigger, latest.TagName, "replace_binary", "原子替换失败，旧版本仍保留: "+err.Error())
@@ -310,7 +342,8 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		restarting = true
 		if err := startUpdateWatchdog(plan); err != nil {
 			preservePlan, recoveryErr := recoverBinaryAfterWatchdogStartFailure(backupPath, err, replaceInstalledPanelBinary)
-			watchdogPlanPreserve = preservePlan
+			restarting = preservePlan || !errors.Is(err, errWatchdogNotLaunched)
+			watchdogPlanPreserve = restarting
 			return nil, panelUpdateFail(trigger, latest.TagName, "start_watchdog", recoveryErr.Error())
 		}
 		watchdogPlanTransferred = true
@@ -358,72 +391,141 @@ func StartPanelAutoUpdateScheduler(currentVersion, configPath string, cfg *confi
 	})
 }
 
-func FinalizePendingPanelUpdate(cfg *config.Config, configPath, currentVersion string) {
+// ResumePendingPanelUpdate reconciles a protected plan before opening SQLite.
+// Legacy v2.2.8 plans remain owned by their existing watchdog.
+func ResumePendingPanelUpdate(cfg *config.Config, configPath, currentVersion string) string {
 	if cfg == nil {
-		return
+		return ""
+	}
+	path := rollbackPlanPath(cfg)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return ""
 	}
 	plan, err := loadTrustedPendingRollbackPlan(cfg, configPath)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			recordPanelUpdateStage("unknown", "", "finalize", "failed", "读取回滚计划失败: "+err.Error())
+		// A running watchdog may finish while the startup process reads the plan.
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return ""
 		}
-		return
+		log.Printf("[更新守护] 无法校验待处理计划，面板保持维护状态: %v", err)
+		return path
 	}
-	if currentVersion == plan.TargetVersion {
-		recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, "new_process_started", "running", "新版本进程已启动，等待 watchdog 健康检查")
+	if plan.BackupDBSHA256 == "" {
+		if currentVersion == plan.TargetVersion {
+			return plan.PlanPath
+		}
+		return ""
+	}
+	if currentVersion != plan.TargetVersion && currentVersion != plan.CurrentVersion {
+		log.Printf("[更新守护] 当前版本未列在待处理计划中，面板保持维护状态")
+		return path
+	}
+	unit := panelUpdateWatchdogUnit(plan)
+	if systemdUnitConfirmedInactive(unit + ".service") {
+		if err := launchUpdateWatchdog(plan, unit); err != nil {
+			log.Printf("[更新守护] 无法恢复待处理更新，面板保持维护状态: %v", err)
+		}
+	}
+	go retryInterruptedUpdateWatchdog(cfg, configPath, plan.PlanPath, plan.ReadyNonce, unit)
+	return path
+}
+
+func retryInterruptedUpdateWatchdog(cfg *config.Config, configPath, path, nonce, unit string) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	timeout := time.NewTimer(6 * time.Minute)
+	defer timeout.Stop()
+	for attempts := 0; attempts < 2; {
+		select {
+		case <-timeout.C:
+			return
+		case <-ticker.C:
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			if !systemdUnitConfirmedInactive(unit + ".service") {
+				continue
+			}
+			plan, err := loadTrustedPendingRollbackPlan(cfg, configPath)
+			if err != nil || plan.ReadyNonce != nonce {
+				return
+			}
+			attempts++
+			if err := launchUpdateWatchdog(plan, unit); err != nil {
+				log.Printf("[更新守护] 重启已中断的守护失败，面板保持维护状态: %v", err)
+			}
+		}
 	}
 }
 
-func RunUpdateWatchdog(cfg *config.Config, configPath, planPath string) {
+func RunUpdateWatchdog(cfg *config.Config, configPath, planPath string) error {
 	plan, err := loadValidatedUpdateWatchdogPlan(cfg, configPath, planPath)
 	if err != nil {
-		log.Printf("[更新守护] 身份或回滚计划校验失败: %v", err)
-		return
+		return fmt.Errorf("身份或回滚计划校验失败: %w", err)
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	var healthErr error
+	resumingRollback := plan.RollbackStarted || validateFileSHA256(cfg.Systemd.BinaryPath, plan.BackupSHA256) == nil
+	if resumingRollback {
+		// Reapply the pinned snapshot after an interrupted rollback. A target
+		// process that can start against that database is not acceptance evidence.
+		deadline = time.Now()
+	}
 	for time.Now().Before(deadline) {
 		time.Sleep(3 * time.Second)
 		healthErr = healthCheckManagedPanelVersion(plan.HealthURL, plan.TargetVersion, verifyPanelServiceMainProcess)
 		if healthErr == nil {
 			recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, "health_check", "success", "更新后健康检查通过")
-			if plan.Trigger == "auto" {
-				sendPanelUpdateMail(true, plan.TargetVersion, "health_check", "自动更新成功，健康检查通过")
-			}
 			setSecuritySetting("panel_auto_update_last_status", "success")
 			setSecuritySetting("panel_auto_update_last_success_at", time.Now().Format(time.RFC3339))
 			setSecuritySetting("panel_auto_update_last_success_version", plan.TargetVersion)
 			ClearPanelUpdateAlertCache()
-			cleanupPanelUpdateBackups(plan)
-			_ = removeWatchdogReadyFile(plan)
-			_ = os.Remove(planPath)
-			return
+			if !finishPanelUpdateRollbackPlan(cfg, plan) {
+				return fmt.Errorf("健康检查通过，待处理计划清理失败")
+			}
+			cleanupPanelUpdateBackups(cfg, plan)
+			if plan.Trigger == "auto" {
+				sendPanelUpdateMail(true, plan.TargetVersion, "health_check", "自动更新成功，健康检查通过")
+			}
+			return nil
 		}
 	}
 	msg := "健康检查超时"
-	if healthErr != nil {
+	if resumingRollback {
+		msg = "恢复未完成的面板更新回滚"
+	} else if healthErr != nil {
 		msg += ": " + healthErr.Error()
 	}
+	releaseDB, err := lockPanelDatabase(cfg, syscall.LOCK_EX)
+	if err != nil {
+		return fmt.Errorf("无法取得面板数据库维护锁，待处理计划已保留: %w", err)
+	}
+	defer releaseDB()
 	ops := productionPanelRollbackOps()
-	ops.prepare = func() (rollbackPlan, bool, error) {
+	ops.prepare = func() (rollbackPlan, error) {
 		// The watchdog can run for 90 seconds. Revalidate the root-owned trust
 		// chain only after the unhealthy service is confirmed inactive, then
 		// persist diagnostics before a database restore closes this connection.
 		validatedPlan, err := loadValidatedUpdateWatchdogPlan(cfg, configPath, planPath)
 		if err != nil {
-			return rollbackPlan{}, false, fmt.Errorf("revalidate rollback identity: %w", err)
+			return rollbackPlan{}, fmt.Errorf("revalidate rollback identity: %w", err)
 		}
 		plan = validatedPlan
-		restoreDatabase := shouldRestoreDBAfterHealthFailure(plan.BackupDB)
+		if err := verifyPanelUpdateDBSnapshot(cfg.Panel.DataDir, plan); err != nil {
+			return rollbackPlan{}, fmt.Errorf("revalidate rollback database snapshot: %w", err)
+		}
+		if !plan.RollbackStarted {
+			plan.RollbackStarted = true
+			if err := writeRollbackPlanFile(plan.PlanPath, plan); err != nil {
+				return rollbackPlan{}, fmt.Errorf("persist rollback intent before database replacement: %w", err)
+			}
+		}
 		recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, "rollback_stop", "success", "新版本服务已停止并确认完全退出")
 		recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, "health_check", "failed", msg)
 		setSecuritySetting("panel_auto_update_last_status", "failed")
 		setSecuritySetting("panel_auto_update_last_stage", "health_check")
 		setSecuritySetting("panel_auto_update_last_error", msg)
-		if plan.Trigger == "auto" {
-			sendPanelUpdateMail(false, plan.TargetVersion, "health_check", msg+"；准备安全回滚旧版本")
-		}
-		return plan, restoreDatabase, nil
+		return plan, nil
 	}
 	stage, err := executePanelRollback(cfg, ops)
 	if err != nil {
@@ -431,22 +533,33 @@ func RunUpdateWatchdog(cfg *config.Config, configPath, planPath string) {
 		if stage == "rollback_stop" {
 			failMsg = "无法确认新版本服务已停止；未触碰数据库或二进制，回滚计划与备份已保留: " + err.Error()
 		}
-		log.Printf("[更新守护] %s", failMsg)
 		if stage != "rollback_stop" {
 			recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, stage, "failed", failMsg)
-			sendPanelUpdateMail(false, plan.TargetVersion, stage, failMsg)
 		}
-		return
+		return errors.New(failMsg)
 	}
 	log.Printf("[更新守护] 旧版本 %s 已恢复并通过健康检查", plan.CurrentVersion)
-	recordPanelUpdateStage(plan.Trigger, plan.CurrentVersion, "rollback_health", "success", "旧版本进程已恢复并通过健康检查")
-	_ = removeWatchdogReadyFile(plan)
-	_ = os.Remove(planPath)
+	// restoreDBFile closes the watchdog connection. Persist the failed update
+	// against the restored database so the auto-update cooldown survives rollback.
+	if err := database.Open(cfg.SQLite.Path); err != nil {
+		log.Printf("[更新守护] 无法在已恢复的数据库中记录更新结果: %v", err)
+	} else {
+		recordPanelUpdateStage(plan.Trigger, plan.TargetVersion, "health_check", "failed", msg)
+		recordOperationLog("panel_"+plan.Trigger+"_update", plan.CurrentVersion, "success", "rollback_health: 旧版本进程已恢复并通过健康检查")
+	}
+	if !finishPanelUpdateRollbackPlan(cfg, plan) {
+		return fmt.Errorf("旧版本已恢复，待处理计划清理失败")
+	}
+	releaseDB()
+	if plan.Trigger == "auto" {
+		sendPanelUpdateMail(false, plan.TargetVersion, "health_check", msg+"；已恢复旧版本")
+	}
+	return nil
 }
 
 type panelRollbackOps struct {
 	stopAndWait   func(time.Duration) error
-	prepare       func() (rollbackPlan, bool, error)
+	prepare       func() (rollbackPlan, error)
 	restoreDB     func(*config.Config, string) error
 	restoreBinary func(string) error
 	start         func() error
@@ -459,7 +572,9 @@ func productionPanelRollbackOps() panelRollbackOps {
 		restoreDB:     restoreDBFile,
 		restoreBinary: replaceInstalledPanelBinary,
 		start: func() error {
-			out, err := exec.Command("systemctl", "start", "ols-wpanel").CombinedOutput()
+			ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, "systemctl", "start", "ols-wpanel").CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("systemctl start ols-wpanel: %w: %s", err, strings.TrimSpace(string(out)))
 			}
@@ -482,14 +597,17 @@ func executePanelRollback(cfg *config.Config, ops panelRollbackOps) (string, err
 		}
 		return stage, cause
 	}
-	plan, restoreDatabase, err := ops.prepare()
+	plan, err := ops.prepare()
 	if err != nil {
 		return failStopped("rollback_validate", err)
 	}
-	if restoreDatabase {
-		if err := ops.restoreDB(cfg, plan.BackupDB); err != nil {
-			return failStopped("rollback_database", fmt.Errorf("restore database backup: %w", err))
-		}
+	// A failed startup can commit part of a migration before recording the new
+	// schema version. Restore the pre-update state before running the old binary.
+	if plan.BackupDB == "" {
+		return failStopped("rollback_database", fmt.Errorf("rollback database snapshot is missing"))
+	}
+	if err := ops.restoreDB(cfg, plan.BackupDB); err != nil {
+		return failStopped("rollback_database", fmt.Errorf("restore database backup: %w", err))
 	}
 	if err := ops.restoreBinary(plan.BackupBinary); err != nil {
 		return failStopped("rollback_binary", fmt.Errorf("restore old panel binary: %w", err))
@@ -504,19 +622,21 @@ func executePanelRollback(cfg *config.Config, ops panelRollbackOps) (string, err
 }
 
 func stopPanelServiceAndWaitInactive(timeout time.Duration) error {
-	out, err := exec.Command("systemctl", "stop", "ols-wpanel").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "stop", "ols-wpanel").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("systemctl stop ols-wpanel: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	deadline := time.Now().Add(timeout)
 	var lastState, lastPID string
 	for {
-		stateOut, stateErr := exec.Command("systemctl", "show", "ols-wpanel.service", "--property=ActiveState", "--value").Output()
-		pidOut, pidErr := exec.Command("systemctl", "show", "ols-wpanel.service", "--property=MainPID", "--value").Output()
+		stateOut, stateErr := systemdUnitProperty("ols-wpanel.service", "ActiveState")
+		pidOut, pidErr := systemdUnitProperty("ols-wpanel.service", "MainPID")
 		if stateErr == nil && pidErr == nil {
-			lastState = strings.TrimSpace(string(stateOut))
-			lastPID = strings.TrimSpace(string(pidOut))
-			if lastState == "inactive" && lastPID == "0" {
+			lastState = stateOut
+			lastPID = pidOut
+			if (lastState == "inactive" || lastState == "failed") && lastPID == "0" {
 				return nil
 			}
 		}
@@ -553,11 +673,11 @@ func recoverBinaryAfterCommittedReplaceFailure(backupPath string, replaceErr err
 	return false, fmt.Errorf("新二进制已替换但目录持久化失败，已恢复旧二进制: %w", replaceErr)
 }
 
-func cleanupUntransferredRollbackPlan(planPath string, transferred, preserve bool) {
-	if planPath == "" || transferred || preserve {
-		return
+func cleanupUntransferredRollbackPlan(planPath string, transferred, preserve bool) bool {
+	if transferred || preserve {
+		return false
 	}
-	_ = os.Remove(planPath)
+	return planPath == "" || removePanelUpdateRollbackPlan(planPath)
 }
 
 func IsPatchBump(current, target string) bool {
@@ -923,7 +1043,7 @@ func replacePanelFileAtomicallyWithSync(srcPath, dstPath string, mode os.FileMod
 	}
 	if err := syncParent(filepath.Dir(dstPath)); err != nil {
 		return &panelFileReplaceError{
-			err:       fmt.Errorf("sync panel binary directory after committed rename: %w", err),
+			err:       fmt.Errorf("sync destination directory after committed rename: %w", err),
 			committed: true,
 		}
 	}
@@ -1203,14 +1323,6 @@ func isReleaseDelayReady(settings autoUpdateSettings, now time.Time) bool {
 		now.Sub(settings.LastAttemptAt) >= settings.ReleaseDelay
 }
 
-func parseSettingMinutes(key string, fallback int) time.Duration {
-	v, err := strconv.Atoi(readSecuritySetting(key))
-	if err != nil || v <= 0 {
-		v = fallback
-	}
-	return time.Duration(v) * time.Minute
-}
-
 func parseSettingTime(key string) time.Time {
 	v := readSecuritySetting(key)
 	if v == "" {
@@ -1291,7 +1403,7 @@ func parseStableSemver(version string) ([3]int, bool) {
 	return out, true
 }
 
-func checkUpdateDiskSpace(binaryPath string, cfg *config.Config) error {
+func checkUpdateDiskSpace(binaryPath string, cfg *config.Config, useWatchdog bool) error {
 	info, err := os.Stat(binaryPath)
 	if err != nil {
 		return fmt.Errorf("读取更新包大小失败: %w", err)
@@ -1299,6 +1411,9 @@ func checkUpdateDiskSpace(binaryPath string, cfg *config.Config) error {
 	targetDirs := []string{filepath.Dir(panelInstallPath)}
 	if cfg != nil && cfg.Panel.BackupDir != "" {
 		targetDirs = append(targetDirs, cfg.Panel.BackupDir)
+	}
+	if cfg != nil && useWatchdog && cfg.Panel.DataDir != cfg.Panel.BackupDir {
+		targetDirs = append(targetDirs, cfg.Panel.DataDir)
 	}
 	required := info.Size()*4 + 64*1024*1024
 	for _, targetDir := range targetDirs {
@@ -1316,6 +1431,16 @@ func checkUpdateDiskSpace(binaryPath string, cfg *config.Config) error {
 
 func rollbackPlanPath(cfg *config.Config) string {
 	return filepath.Join(cfg.Panel.DataDir, "update_rollback.json")
+}
+
+func checkNoPendingRollbackPlan(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("检查已有更新回滚计划失败: %w", err)
+	}
+	return fmt.Errorf("存在待处理的更新回滚计划，请先检查更新守护与面板服务状态")
 }
 
 func newWatchdogReadyNonce() (string, error) {
@@ -1394,13 +1519,17 @@ func validateRollbackPlanWriteTarget(path string, expectedUID uint32) error {
 }
 
 // SignalUpdateWatchdogReady is called only after the watchdog executable has
-// passed its special distribution-identity gate and opened the panel database.
+// passed its distribution-identity gate. Recovery does not require a working
+// live database connection.
 // The updater will not restart the service unless it observes this plan-bound,
 // root-only nonce and re-confirms the transient watchdog unit is still active.
 func SignalUpdateWatchdogReady(cfg *config.Config, configPath, planPath string) error {
 	plan, err := loadValidatedUpdateWatchdogPlan(cfg, configPath, planPath)
 	if err != nil {
 		return err
+	}
+	if err := verifyPanelUpdateDBSnapshot(cfg.Panel.DataDir, plan); err != nil {
+		return fmt.Errorf("verify rollback database snapshot before watchdog activation: %w", err)
 	}
 	return writeWatchdogReadyFile(plan, uint32(os.Geteuid()))
 }
@@ -1540,37 +1669,80 @@ func healthURL(cfg *config.Config) string {
 	return fmt.Sprintf("%s://127.0.0.1:%d/healthz", scheme, port)
 }
 
-func startUpdateWatchdog(plan rollbackPlan) error {
-	if err := validateWatchdogReadyFields(plan); err != nil {
-		return err
-	}
-	backupInfo, err := os.Lstat(plan.BackupBinary)
-	if err != nil {
-		return fmt.Errorf("inspect rollback backup binary: %w", err)
-	}
-	if err := removeWatchdogReadyFile(plan); err != nil {
-		return fmt.Errorf("clear stale watchdog ready file: %w", err)
-	}
-	unit := fmt.Sprintf("ols-wpanel-update-watchdog-%d", time.Now().UnixNano())
-	cmd := exec.Command(
-		"systemd-run",
-		"--unit", unit,
-		"--collect",
-		"--property", "Type=simple",
-		"--property", "KillMode=process",
-		plan.BackupBinary,
-		"--update-watchdog", plan.PlanPath,
-		"--config", plan.ConfigPath,
-	)
+var errWatchdogNotLaunched = errors.New("update watchdog was not launched")
+
+func panelUpdateWatchdogUnit(plan rollbackPlan) string {
+	return "ols-wpanel-update-watchdog-" + plan.ReadyNonce
+}
+
+func launchUpdateWatchdog(plan rollbackPlan, unit string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemd-run", "--unit", unit, "--collect", "--property", "Type=simple", "--property", "KillMode=process",
+		plan.BackupBinary, "--update-watchdog", plan.PlanPath, "--config", plan.ConfigPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
+	return nil
+}
+
+func systemdUnitConfirmedInactive(unit string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, "systemctl", "show", unit, "--property=LoadState", "--property=ActiveState", "--property=MainPID").Output()
+	return systemdUnitPropertiesInactive(string(out))
+}
+
+func systemdUnitProperty(unit, property string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "show", unit, "--property="+property, "--value").Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func systemdUnitPropertiesInactive(properties string) bool {
+	fields := make(map[string]string, 3)
+	for _, line := range strings.Split(properties, "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if found {
+			fields[name] = value
+		}
+	}
+	if fields["LoadState"] == "not-found" && fields["ActiveState"] == "inactive" && fields["MainPID"] == "" {
+		return true
+	}
+	return fields["MainPID"] == "0" && (fields["ActiveState"] == "inactive" || fields["ActiveState"] == "failed")
+}
+
+func startUpdateWatchdog(plan rollbackPlan) (retErr error) {
+	if err := validateWatchdogReadyFields(plan); err != nil {
+		return errors.Join(errWatchdogNotLaunched, err)
+	}
+	backupInfo, err := os.Lstat(plan.BackupBinary)
+	if err != nil {
+		return errors.Join(errWatchdogNotLaunched, fmt.Errorf("inspect rollback backup binary: %w", err))
+	}
+	if err := removeWatchdogReadyFile(plan); err != nil {
+		return errors.Join(errWatchdogNotLaunched, fmt.Errorf("clear stale watchdog ready file: %w", err))
+	}
+	unit := panelUpdateWatchdogUnit(plan)
 	unitName := unit + ".service"
+	if err := launchUpdateWatchdog(plan, unit); err != nil {
+		if systemdUnitConfirmedInactive(unitName) {
+			return errors.Join(errWatchdogNotLaunched, err)
+		}
+		return err
+	}
 	readyAccepted := false
 	defer func() {
 		if !readyAccepted {
-			_ = exec.Command("systemctl", "stop", unitName).Run()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = exec.CommandContext(ctx, "systemctl", "stop", unitName).Run()
+			cancel()
+			if systemdUnitConfirmedInactive(unitName) {
+				retErr = errors.Join(errWatchdogNotLaunched, retErr)
+			}
 		}
 		_ = removeWatchdogReadyFile(plan)
 	}()
@@ -1602,9 +1774,9 @@ func startUpdateWatchdog(plan rollbackPlan) error {
 				return fmt.Errorf("watchdog ready handshake is unsafe: %w", err)
 			}
 		}
-		stateOut, stateErr := exec.Command("systemctl", "show", unitName, "--property=ActiveState", "--value").Output()
+		stateOut, stateErr := systemdUnitProperty(unitName, "ActiveState")
 		if stateErr == nil {
-			lastState = strings.TrimSpace(string(stateOut))
+			lastState = stateOut
 			if lastState == "failed" || lastState == "inactive" {
 				break
 			}
@@ -1615,19 +1787,18 @@ func startUpdateWatchdog(plan rollbackPlan) error {
 }
 
 func verifyWatchdogUnitProcess(unitName string, backupInfo os.FileInfo) (int, string, error) {
-	stateOut, err := exec.Command("systemctl", "show", unitName, "--property=ActiveState", "--value").Output()
+	state, err := systemdUnitProperty(unitName, "ActiveState")
 	if err != nil {
 		return 0, "unknown", fmt.Errorf("query watchdog unit state: %w", err)
 	}
-	state := strings.TrimSpace(string(stateOut))
 	if state != "active" {
 		return 0, state, fmt.Errorf("watchdog unit is not active")
 	}
-	pidOut, err := exec.Command("systemctl", "show", unitName, "--property=MainPID", "--value").Output()
+	pidOut, err := systemdUnitProperty(unitName, "MainPID")
 	if err != nil {
 		return 0, state, fmt.Errorf("query watchdog main PID: %w", err)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidOut)))
+	pid, err := strconv.Atoi(pidOut)
 	if err != nil || pid <= 0 {
 		return 0, state, fmt.Errorf("watchdog unit has invalid main PID")
 	}
@@ -1638,12 +1809,12 @@ func verifyWatchdogUnitProcess(unitName string, backupInfo os.FileInfo) (int, st
 	if !os.SameFile(backupInfo, runningInfo) {
 		return 0, state, fmt.Errorf("watchdog executable does not match protected backup")
 	}
-	confirmPIDOut, err := exec.Command("systemctl", "show", unitName, "--property=MainPID", "--value").Output()
-	if err != nil || strings.TrimSpace(string(confirmPIDOut)) != strconv.Itoa(pid) {
+	confirmPIDOut, err := systemdUnitProperty(unitName, "MainPID")
+	if err != nil || confirmPIDOut != strconv.Itoa(pid) {
 		return 0, state, fmt.Errorf("watchdog main PID changed during verification")
 	}
-	confirmStateOut, err := exec.Command("systemctl", "show", unitName, "--property=ActiveState", "--value").Output()
-	if err != nil || strings.TrimSpace(string(confirmStateOut)) != "active" {
+	confirmStateOut, err := systemdUnitProperty(unitName, "ActiveState")
+	if err != nil || confirmStateOut != "active" {
 		return 0, state, fmt.Errorf("watchdog unit left active state during verification")
 	}
 	return pid, state, nil
@@ -1709,7 +1880,7 @@ func healthCheckVersionWithResponder(rawURL, expectedVersion string, verifyRespo
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload); err != nil {
 		return fmt.Errorf("解析 healthz 失败: %w", err)
 	}
-	if !payload.OK || normalizePanelVersion(payload.Version) != normalizePanelVersion(expectedVersion) {
+	if !payload.OK || expectedVersion != "" && normalizePanelVersion(payload.Version) != normalizePanelVersion(expectedVersion) {
 		return fmt.Errorf("healthz 版本不匹配: got=%s want=%s", payload.Version, expectedVersion)
 	}
 	if verifyResponder != nil {
@@ -1744,19 +1915,7 @@ func panelHealthConnectionFromConn(conn net.Conn) (panelHealthConnection, error)
 // Restoring panel data must also work when the running binary predates the
 // version field added to /healthz.
 func healthCheck(rawURL string) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	if strings.HasPrefix(rawURL, "https://") {
-		client.Transport = &http.Transport{TLSClientConfig: insecureLocalTLSConfig()}
-	}
-	resp, err := client.Get(rawURL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("healthz HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return healthCheckManagedPanelVersion(rawURL, "", verifyPanelServiceMainProcess)
 }
 
 func waitForPanelVersion(rawURL, expectedVersion string, timeout time.Duration) error {
@@ -1783,11 +1942,7 @@ type systemdPropertyReader func(string) (string, error)
 
 func verifyPanelServiceMainProcess(connection panelHealthConnection) error {
 	return verifyPanelServiceMainProcessAt(panelInstallPath, 0, connection, func(property string) (string, error) {
-		out, err := exec.Command("systemctl", "show", "ols-wpanel.service", "--property="+property, "--value").Output()
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(out)), nil
+		return systemdUnitProperty("ols-wpanel.service", property)
 	})
 }
 
@@ -1978,25 +2133,114 @@ func insecureLocalTLSConfig() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
 }
 
-func shouldRestoreDBAfterHealthFailure(backupPath string) bool {
-	if backupPath == "" {
+func pinPanelUpdateDBSnapshot(dataDir, backupPath string) (string, string, error) {
+	expectedUID := uint32(os.Geteuid())
+	if !exactAbsolutePath(dataDir) {
+		return "", "", fmt.Errorf("snapshot data directory must be an exact absolute path")
+	}
+	if err := validateOwnedDirectory(dataDir, expectedUID); err != nil {
+		return "", "", fmt.Errorf("snapshot data directory is unsafe: %w", err)
+	}
+	if err := validateOwnedRegularFile(backupPath, expectedUID, 0o077); err != nil {
+		return "", "", fmt.Errorf("snapshot source is unsafe: %w", err)
+	}
+	dir, err := os.MkdirTemp(dataDir, panelUpdateDBSnapshotPrefix)
+	if err != nil {
+		return "", "", err
+	}
+	path := filepath.Join(dir, panelUpdateDBSnapshotName)
+	complete := false
+	defer func() {
+		if !complete {
+			removePanelUpdateDBSnapshot(dataDir, path)
+		}
+	}()
+	if err := copyPanelFile(backupPath, path, 0o600); err != nil {
+		return "", "", fmt.Errorf("copy rollback snapshot: %w", err)
+	}
+	if err := database.VerifyPanelDBBackup(path); err != nil {
+		return "", "", fmt.Errorf("verify rollback snapshot: %w", err)
+	}
+	digest, err := fileSHA256Hex(path)
+	if err != nil {
+		return "", "", fmt.Errorf("hash rollback snapshot: %w", err)
+	}
+	if err := syncDirectory(dir); err != nil {
+		return "", "", fmt.Errorf("sync rollback snapshot directory: %w", err)
+	}
+	if err := syncDirectory(dataDir); err != nil {
+		return "", "", fmt.Errorf("sync rollback snapshot parent: %w", err)
+	}
+	complete = true
+	return path, digest, nil
+}
+
+func panelUpdateDBSnapshotPathValid(dataDir, path string) bool {
+	if !exactAbsolutePath(path) || filepath.Base(path) != panelUpdateDBSnapshotName {
 		return false
 	}
-	db := database.GetDB()
-	if db == nil {
-		return true
+	dir := filepath.Dir(path)
+	return filepath.Dir(dir) == dataDir && strings.HasPrefix(filepath.Base(dir), panelUpdateDBSnapshotPrefix) && filepath.Base(dir) != panelUpdateDBSnapshotPrefix
+}
+
+func verifyPanelUpdateDBSnapshot(dataDir string, plan rollbackPlan) error {
+	if !panelUpdateDBSnapshotPathValid(dataDir, plan.BackupDB) || !validSHA256Hex(plan.BackupDBSHA256) {
+		return fmt.Errorf("rollback database snapshot identity is invalid")
 	}
-	var version string
-	if err := db.QueryRow("SELECT version FROM schema_version ORDER BY updated_at DESC, rowid DESC LIMIT 1").Scan(&version); err != nil {
-		return true
+	expectedUID := uint32(os.Geteuid())
+	if err := validateOwnedDirectory(filepath.Dir(plan.BackupDB), expectedUID); err != nil {
+		return fmt.Errorf("rollback database snapshot directory is unsafe: %w", err)
 	}
-	for _, table := range []string{"admin_users", "websites", "security_settings"} {
-		var n int
-		if err := db.QueryRow("SELECT COUNT(*) FROM " + table + " LIMIT 1").Scan(&n); err != nil {
-			return true
+	if err := validateOwnedRegularFile(plan.BackupDB, expectedUID, 0o077); err != nil {
+		return fmt.Errorf("rollback database snapshot file is unsafe: %w", err)
+	}
+	return validateFileSHA256(plan.BackupDB, plan.BackupDBSHA256)
+}
+
+func removePanelUpdateDBSnapshot(dataDir, path string) {
+	if !panelUpdateDBSnapshotPathValid(dataDir, path) {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := validateOwnedDirectory(dir, uint32(os.Geteuid())); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[更新守护] 回滚快照目录不安全，已保留: %v", err)
 		}
+		return
 	}
-	return false
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[更新守护] 清理回滚快照失败: %v", err)
+		return
+	}
+	if err := os.Remove(dir); err != nil {
+		log.Printf("[更新守护] 清理回滚快照目录失败: %v", err)
+	}
+}
+
+func finishPanelUpdateRollbackPlan(cfg *config.Config, plan rollbackPlan) bool {
+	if err := removeWatchdogReadyFile(plan); err != nil {
+		log.Printf("[更新守护] 清理就绪状态失败，已保留回滚计划: %v", err)
+		return false
+	}
+	if !removePanelUpdateRollbackPlan(plan.PlanPath) {
+		return false
+	}
+	if plan.BackupDBSHA256 != "" {
+		removePanelUpdateDBSnapshot(cfg.Panel.DataDir, plan.BackupDB)
+	}
+	return true
+}
+
+func removePanelUpdateRollbackPlan(planPath string) bool {
+	if err := os.Remove(planPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[更新守护] 清理回滚计划失败，已保留回滚快照: %v", err)
+		return false
+	}
+	if err := syncDirectory(filepath.Dir(planPath)); err != nil {
+		log.Printf("[更新守护] 同步回滚计划清理状态失败，已保留回滚快照: %v", err)
+		return false
+	}
+	return true
 }
 
 func restoreDBFile(cfg *config.Config, backupPath string) (retErr error) {
@@ -2284,9 +2528,9 @@ func setSecuritySetting(key, value string) {
 		ON CONFLICT(skey) DO UPDATE SET svalue = excluded.svalue, updated_at = excluded.updated_at`, key, value)
 }
 
-func cleanupPanelUpdateBackups(plan rollbackPlan) {
+func cleanupPanelUpdateBackups(cfg *config.Config, plan rollbackPlan) {
 	if plan.BackupDB != "" {
-		backupDir := filepath.Dir(plan.BackupDB)
+		backupDir := filepath.Join(cfg.Panel.BackupDir, "panel-db")
 		if removed := database.CleanupOldDBBackups(backupDir, panelDBBackupKeep); removed > 0 {
 			recordOperationLog("panel_"+plan.Trigger+"_update", plan.TargetVersion, "success", fmt.Sprintf("cleanup_database_backups: 已清理 %d 份旧数据库备份", removed))
 		}
@@ -2319,13 +2563,4 @@ func cleanupPanelBinaryBackups(keep int) int {
 		}
 	}
 	return removed
-}
-
-func LocalOnly(c net.Addr) bool {
-	host, _, err := net.SplitHostPort(c.String())
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

@@ -21,14 +21,26 @@ import (
 // These boundaries let the HTTP contract be checked with portable local data.
 func setWebsiteBackupStorageTestBoundaries(t *testing.T, points []models.SiteBackup, artifacts bool, storageErr error) {
 	t.Helper()
-	oldList, oldHas := listWebsiteSiteBackups, hasWebsiteSiteBackupArtifacts
+	oldList, oldHas, oldCount := listWebsiteSiteBackups, hasWebsiteSiteBackupArtifacts, countWebsiteSiteBackupRecords
 	listWebsiteSiteBackups = func(context.Context, *models.Website) ([]models.SiteBackup, error) {
 		return points, storageErr
 	}
 	hasWebsiteSiteBackupArtifacts = func(context.Context, *models.Website) (bool, error) {
 		return artifacts, storageErr
 	}
-	t.Cleanup(func() { listWebsiteSiteBackups, hasWebsiteSiteBackupArtifacts = oldList, oldHas })
+	countWebsiteSiteBackupRecords = func(ctx context.Context, site *models.Website) (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		entries, err := os.ReadDir(filepath.Join(config.AppConfig.Panel.BackupDir, site.Domain, "site-operations"))
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return len(entries), err
+	}
+	t.Cleanup(func() {
+		listWebsiteSiteBackups, hasWebsiteSiteBackupArtifacts, countWebsiteSiteBackupRecords = oldList, oldHas, oldCount
+	})
 }
 
 func TestBackupUsageIncludesWholeSiteAndRetainedOperationData(t *testing.T) {

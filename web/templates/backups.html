@@ -470,10 +470,12 @@ function backupsOverview() {
             await this.fetchOverview();
             if (!this.alive || this.maintenanceRecoveryStates[site.site_id] !== state) return;
             const current = this.sites.find(s => s.site_id === site.site_id);
-            if (this.overviewError || !current || !['active', 'backup_maintenance'].includes(current.status)) {
+            if (this.overviewError || !current || !['active', 'paused', 'backup_maintenance'].includes(current.status)) {
                 state.phase = 'unknown'; state.message = t('backups.recovery_status_unknown');
             } else if (current.status === 'active') {
                 state.phase = 'checked'; state.message = t('backups.recovery_access_active');
+            } else if (current.status === 'paused') {
+                state.phase = 'checked'; state.message = t('backups.recovery_access_paused');
             } else {
                 state.phase = previous?.phase === 'unknown' && this.operationChecks[site.site_id] !== true ? 'unknown' : 'failed';
                 state.message = t('backups.recovery_still_maintenance');

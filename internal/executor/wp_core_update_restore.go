@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/zangwp/OLS-WPanel/internal/config"
 )
 
 const (
@@ -29,7 +31,7 @@ func defaultWPCoreDatabaseRestorer(ctx context.Context, dbName, backupPath strin
 	if err := validateRestoreBackupFile(backupPath); err != nil {
 		return errors.New("invalid update database backup")
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return errors.New("database credentials unavailable")
 	}

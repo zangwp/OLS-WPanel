@@ -64,7 +64,7 @@ jobs:
         # actions/setup-go v7.0.0
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.9'
+          go-version: '1.26.11'
           check-latest: false
           cache: false
 
@@ -170,18 +170,9 @@ jobs:
           test "${#packages[@]}" -gt 0
           go test -trimpath "${packages[@]}"
 
-      - name: Verify real systemd rollback lifecycle
+      - name: Verify privileged recovery and service checks
         shell: bash
-        run: |
-          set -euo pipefail
-          test_binary="$RUNNER_TEMP/ols-firewall-systemd.test"
-          test_log="$RUNNER_TEMP/ols-firewall-systemd.log"
-          go test -trimpath -c -o "$test_binary" ./internal/executor
-          sudo env OLS_WPANEL_SYSTEMD_TEST=1 "$test_binary" -test.run '^TestFirewallRollbackSystemd$' -test.count=1 -test.v | tee "$test_log"
-          grep -Fq -- '--- PASS: TestFirewallRollbackSystemd ' "$test_log"
-          grep -Fq SYSTEMD_FIREWALL_ROLLBACK_OK "$test_log"
-          sudo "$test_binary" -test.run '^TestOLSWebAdminReadAccessLinux$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ols-webadmin-read.log"
-          grep -Fq -- '--- PASS: TestOLSWebAdminReadAccessLinux ' "$RUNNER_TEMP/ols-webadmin-read.log"
+        run: bash tests/privileged_runtime.sh
 
       - name: Verify locked-site OpenLiteSpeed runtime on Debian 13
         shell: bash
@@ -298,7 +289,7 @@ jobs:
           go_version="$(go env GOVERSION)"
           required_go_version="$(awk '$1 == "toolchain" { print $2; exit }' go.mod)"
           test -n "$required_go_version"
-          test "$required_go_version" = 'go1.26.9'
+          test "$required_go_version" = 'go1.26.11'
           test "$go_version" = "$required_go_version"
           test -f "$go_root/LICENSE"
           test ! -L "$go_root/LICENSE"
@@ -439,7 +430,7 @@ jobs:
         # actions/setup-go v7.0.0
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.9'
+          go-version: '1.26.11'
           check-latest: false
           cache: true
 
@@ -491,18 +482,9 @@ jobs:
           "$RUNNER_TEMP/ols-wpanel-arm64" --info --config "$preflight_dir/config.json" > "$preflight_dir/info.txt"
           grep -Fq 'OLS WPanel' "$preflight_dir/info.txt"
 
-      - name: Verify real systemd rollback lifecycle
+      - name: Verify privileged recovery and service checks
         shell: bash
-        run: |
-          set -euo pipefail
-          test_binary="$RUNNER_TEMP/ols-firewall-systemd.test"
-          test_log="$RUNNER_TEMP/ols-firewall-systemd.log"
-          go test -trimpath -c -o "$test_binary" ./internal/executor
-          sudo env OLS_WPANEL_SYSTEMD_TEST=1 "$test_binary" -test.run '^TestFirewallRollbackSystemd$' -test.count=1 -test.v | tee "$test_log"
-          grep -Fq -- '--- PASS: TestFirewallRollbackSystemd ' "$test_log"
-          grep -Fq SYSTEMD_FIREWALL_ROLLBACK_OK "$test_log"
-          sudo "$test_binary" -test.run '^TestOLSWebAdminReadAccessLinux$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ols-webadmin-read.log"
-          grep -Fq -- '--- PASS: TestOLSWebAdminReadAccessLinux ' "$RUNNER_TEMP/ols-webadmin-read.log"
+        run: bash tests/privileged_runtime.sh
 
       - name: Verify locked-site OpenLiteSpeed runtime on Debian 13
         shell: bash
@@ -790,6 +772,12 @@ jobs:
             release_notes=$(printf '%s\n\n%s\n\n%s' \
               'Fixes LiteSpeed Cache ownership during WordPress site creation, prepares the plugin before requesting SSL, and improves rollback reporting and IPv4/IPv6 diagnostics. Run `o update` to upgrade.' \
               '修复 WordPress 建站时的 LiteSpeed Cache 文件权限错误，在申请 SSL 前准备插件，并改进回滚提示及 IPv4/IPv6 地址诊断。使用 `o update` 升级。' \
+              "$release_notes")
+          fi
+          if [[ "$RELEASE_TAG" == 'v2.2.9' ]]; then
+            release_notes=$(printf '%s\n\n%s\n\n%s' \
+              'Improves panel upgrade, rollback and database restore, protects OpenLiteSpeed upload buffers from temporary-file cleanup, and tightens WordPress file publication and TLS certificate checks. Keep a panel database backup before upgrading from v2.2.8, then run `o update`.' \
+              '改进面板升级、回滚和数据库恢复，保护 OpenLiteSpeed 上传缓冲目录，并完善 WordPress 文件写入与 TLS 证书校验。从 v2.2.8 升级前请保留一份面板数据库备份，再运行 `o update`。' \
               "$release_notes")
           fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \

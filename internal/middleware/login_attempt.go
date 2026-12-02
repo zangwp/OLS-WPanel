@@ -19,6 +19,7 @@ type LoginAttemptTracker struct {
 	AttemptWindow    time.Duration
 	BanDurationHours int
 	mu               sync.Mutex
+	lastCleanup      time.Time
 }
 
 var loginAttemptAddPersistBan = executor.AddPersistBan
@@ -35,6 +36,10 @@ func NewLoginAttemptTracker(db *sql.DB, maxAttempts int, windowMinutes int, banH
 func (t *LoginAttemptTracker) RecordAttempt(ip string, attemptType string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if now := time.Now(); t.lastCleanup.IsZero() || now.Sub(t.lastCleanup) >= time.Minute {
+		t.lastCleanup = now
+		t.CleanupOldAttempts()
+	}
 	// Web authentication records the attempted username and browser itself.
 	// Gateway failures and newly created bans must also survive counter cleanup.
 	if attemptType == "basic_auth" && t.Audit != nil {
@@ -134,5 +139,5 @@ func (t *LoginAttemptTracker) ClearAttempts(ip string) {
 
 func (t *LoginAttemptTracker) CleanupOldAttempts() {
 	cutoff := time.Now().UTC().Add(-t.AttemptWindow).Format("2006-01-02 15:04:05")
-	_, _ = t.DB.Exec("DELETE FROM login_attempts WHERE created_at < ?", cutoff)
+	_, _ = t.DB.Exec("DELETE FROM login_attempts WHERE id IN (SELECT id FROM login_attempts WHERE created_at < ? ORDER BY id LIMIT 5000)", cutoff)
 }

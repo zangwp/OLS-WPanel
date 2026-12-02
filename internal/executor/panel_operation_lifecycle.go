@@ -18,11 +18,30 @@ type panelOperationLifecycle struct {
 	active   int
 	blocked  bool
 	stopping bool
+	resumeIf func() bool
+}
+
+// A restore can fail in its separate unit before stopping this process. Only
+// that handoff may reopen admission, and only when its durable result is known.
+func (l *panelOperationLifecycle) resumeAfterRestoreIf(confirmed func() bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.blocked && !l.stopping {
+		l.resumeIf = confirmed
+	}
+}
+
+func (l *panelOperationLifecycle) blockedLocked() bool {
+	if l.blocked && !l.stopping && l.resumeIf != nil && l.resumeIf() {
+		l.blocked = false
+		l.resumeIf = nil
+	}
+	return l.blocked
 }
 
 func (l *panelOperationLifecycle) acquire() (func(), error) {
 	l.mu.Lock()
-	if l.blocked {
+	if l.blockedLocked() {
 		l.mu.Unlock()
 		return nil, ErrPanelOperationsClosed
 	}
@@ -35,7 +54,7 @@ func (l *panelOperationLifecycle) acquire() (func(), error) {
 func (l *panelOperationLifecycle) beginUpdate() (func(), error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.blocked {
+	if l.blockedLocked() {
 		return nil, ErrPanelOperationsClosed
 	}
 	if l.active != 0 {
@@ -49,7 +68,7 @@ func (l *panelOperationLifecycle) beginUpdate() (func(), error) {
 func (l *panelOperationLifecycle) updateBlocker() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.blocked {
+	if l.blockedLocked() {
 		return ErrPanelOperationsClosed
 	}
 	if l.active != 0 {
@@ -60,6 +79,7 @@ func (l *panelOperationLifecycle) updateBlocker() error {
 
 func (l *panelOperationLifecycle) stopAdmission() {
 	l.mu.Lock()
+	l.resumeIf = nil
 	l.stopping = true
 	l.blocked = true
 	l.mu.Unlock()

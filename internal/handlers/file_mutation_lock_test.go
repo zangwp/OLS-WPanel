@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -243,7 +244,7 @@ func TestFileMutationLiveWriteHandlersRefuseFrozenSite(t *testing.T) {
 				contentType = mw.FormDataContentType()
 				fn = h.Upload
 			case "upload_complete":
-				s := uploadSession{Filename: "new.txt", SiteID: 1, Path: "/", TotalChunks: 1, CreatedAt: time.Now().Unix()}
+				s := uploadSession{Filename: "new.txt", SiteID: 1, Path: "/", FileSize: int64(len("new")), TotalChunks: 1, CreatedAt: time.Now().Unix()}
 				dir := uploadSessionDir("test-frozen")
 				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
@@ -321,6 +322,13 @@ func TestFileMutationLiveWriteHandlersRefuseFrozenSite(t *testing.T) {
 
 func TestFileMutationActiveSiteWritesCompleteAndRelease(t *testing.T) {
 	root, _ := setupFileMutationSites(t)
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.GetDB().Exec("UPDATE websites SET system_user=? WHERE id=1", account.Username); err != nil {
+		t.Fatal(err)
+	}
 	closed := useFileMutationTestKernel(t)
 	if err := os.WriteFile(filepath.Join(root, "old.txt"), []byte("preserved bytes"), 0600); err != nil {
 		t.Fatal(err)

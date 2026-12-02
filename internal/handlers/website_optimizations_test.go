@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 )
 
@@ -612,6 +614,16 @@ func TestSaveWPOptimizationsRejectsStaleUpdateCheckState(t *testing.T) {
 
 func setupWebsiteOptimizationsTestDB(t *testing.T) {
 	t.Helper()
+	php, err := exec.LookPath("php")
+	if err != nil {
+		if os.Getenv("OLS_WPANEL_REQUIRE_PHP_TESTS") == "1" {
+			t.Fatalf("PHP CLI required: %v", err)
+		}
+		t.Skip("PHP CLI unavailable")
+	}
+	oldConfig := config.AppConfig
+	config.AppConfig = &config.Config{Paths: config.PathsConfig{LSPHPCLI: php}}
+	t.Cleanup(func() { config.AppConfig = oldConfig })
 	oldPublish := publishSiteOLSWithCacheRollback
 	publishSiteOLSWithCacheRollback = func(int, int, int) error { return nil }
 	oldDB := database.DB
@@ -628,17 +640,17 @@ func setupWebsiteOptimizationsTestDB(t *testing.T) {
 	})
 
 	webRoot := t.TempDir()
-	config := `<?php
+	wpConfig := `<?php
 define('DB_NAME', 'db_example');
 define('DB_USER', 'user_example');
 define('DB_PASSWORD', 'secret');
 $table_prefix = 'wp_';
 `
-	if err := os.WriteFile(filepath.Join(webRoot, "wp-config.php"), []byte(config), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(webRoot, "wp-config.php"), []byte(wpConfig), 0600); err != nil {
 		t.Fatalf("write wp-config.php: %v", err)
 	}
 
-	_, err := database.GetDB().Exec(`
+	_, err = database.GetDB().Exec(`
 		INSERT INTO websites (
 			id, name, domain, aliases, status, system_user, web_root, log_dir,
 			db_name, db_user, lsphp_socket_path, ols_vhost_config_path, site_type

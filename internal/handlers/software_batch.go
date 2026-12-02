@@ -56,11 +56,11 @@ func buildPHPBatchConfig(content string, values map[string]string) (string, erro
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		content = replaceIniValue(content, key, values[key])
+		content = executor.SetPHPIniValue(content, key, values[key])
 	}
 	// Validate related sizes against the entire proposed configuration, including unchanged values.
 	size := func(key string) (uint64, error) {
-		v := strings.ToUpper(strings.TrimSpace(findPHPIniValue(content, key)))
+		v := strings.ToUpper(strings.TrimSpace(executor.PHPIniValue(content, key)))
 		if v == "" {
 			return 0, fmt.Errorf("missing PHP setting: %s", key)
 		}

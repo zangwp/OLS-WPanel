@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -90,10 +91,10 @@ func executeEnableSSL(task *Task) TaskResult {
 			log.Printf("写入私钥文件失败: %v", err)
 			return TaskResult{Success: false, Message: "写入私钥文件失败"}
 		}
-		expiry, applyErr = validateCertificate(stageCertPath, site.Domain)
+		expiry, applyErr = validateWebsiteKeyPair(stageCertPath, stageKeyPath, site.Domain, site.Aliases)
 		if applyErr != nil {
 			log.Printf("证书验证失败: %v", applyErr)
-			return TaskResult{Success: false, Message: "证书验证失败"}
+			return taskFailure("证书验证失败", applyErr)
 		}
 	} else {
 		documentRoot, err := EnsureEffectiveDocumentRoot(site.WebRoot, site.SiteType, site.DocumentRootSubdir, site.SystemUser)
@@ -361,18 +362,14 @@ func obtainLegoCert(domain string, aliases string, webRoot string, certDir strin
 	}
 
 	provider := &webrootProvider{webroot: webRoot}
+	defer provider.close()
 	if err := client.Challenge.SetHTTP01Provider(provider); err != nil {
 		return time.Time{}, fmt.Errorf("设置HTTP-01验证提供者失败: %w", err)
 	}
 
-	domains := []string{domain}
-	if aliases != "" {
-		for _, a := range strings.Split(aliases, "\n") {
-			a = strings.TrimSpace(a)
-			if a != "" && a != domain {
-				domains = append(domains, a)
-			}
-		}
+	domains, err := normalizeOLSDomains(domain, splitAliases(aliases))
+	if err != nil {
+		return time.Time{}, err
 	}
 
 	req := certificate.ObtainRequest{
@@ -400,7 +397,7 @@ func obtainLegoCert(domain string, aliases string, webRoot string, certDir strin
 		return time.Time{}, fmt.Errorf("保存私钥失败: %w", err)
 	}
 
-	expiry, err := validateCertificate(certPath, domain)
+	expiry, err := validateWebsiteKeyPair(certPath, keyPath, domain, aliases)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("验证签发证书失败: %w", err)
 	}
@@ -410,20 +407,95 @@ func obtainLegoCert(domain string, aliases string, webRoot string, certDir strin
 
 type webrootProvider struct {
 	webroot string
+	mu      sync.Mutex
+	files   map[string]publishedChallenge
 }
 
-func (w *webrootProvider) Present(domain, token, keyAuth string) error {
-	challengePath := filepath.Join(w.webroot, ".well-known", "acme-challenge")
-	if err := os.MkdirAll(challengePath, 0755); err != nil {
+type publishedChallenge struct {
+	dir      *os.Root
+	identity os.FileInfo
+}
+
+func (w *webrootProvider) Present(_ string, token, keyAuth string) error {
+	if !rootedFileName(token) {
+		return errors.New("invalid ACME challenge token")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, published := w.files[token]; published {
+		return &os.PathError{Op: "present ACME challenge", Path: token, Err: os.ErrExist}
+	}
+	root, err := openSitePermissionRoot(w.webroot)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(challengePath, token), []byte(keyAuth), 0644)
+	defer root.Close()
+	path := filepath.Join(".well-known", "acme-challenge")
+	if err := root.MkdirAll(path, 0755); err != nil {
+		return err
+	}
+	dir, err := root.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+	challenge := publishedChallenge{dir: dir}
+	err = PublishRootFile(dir, token, false, func(file *os.File) error {
+		if _, err := file.WriteString(keyAuth); err != nil {
+			return err
+		}
+		if err := file.Chmod(0644); err != nil {
+			return err
+		}
+		identity, err := file.Stat()
+		challenge.identity = identity
+		return err
+	}, nil)
+	if err != nil {
+		_ = dir.Close()
+		return err
+	}
+	if w.files == nil {
+		w.files = make(map[string]publishedChallenge)
+	}
+	w.files[token] = challenge
+	return nil
 }
 
-func (w *webrootProvider) CleanUp(domain, token, keyAuth string) error {
-	challengeFile := filepath.Join(w.webroot, ".well-known", "acme-challenge", token)
-	os.Remove(challengeFile)
-	return nil
+func (w *webrootProvider) CleanUp(_ string, token, _ string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	challenge, ok := w.files[token]
+	if !ok {
+		return nil
+	}
+	delete(w.files, token)
+	return challenge.remove(token)
+}
+
+func (c publishedChallenge) remove(token string) error {
+	defer c.dir.Close()
+	current, err := c.dir.Lstat(token)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(c.identity, current) {
+		return errors.New("ACME challenge file was replaced before cleanup")
+	}
+	return c.dir.Remove(token)
+}
+
+func (w *webrootProvider) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for token, challenge := range w.files {
+		if err := challenge.remove(token); err != nil {
+			log.Printf("ACME challenge cleanup: %v", err)
+		}
+	}
+	clear(w.files)
 }
 
 func applySSLOLSVHostToSite(site *models.Website, certPath, keyPath string) error {
@@ -528,66 +600,59 @@ func restorePublishedSSLCertDir(certDir, backupDir string, hadOld bool) error {
 	return nil
 }
 
-func validateCertificate(certPath string, domain string) (time.Time, error) {
+func validateWebsiteKeyPair(certPath, keyPath, domain, aliases string) (time.Time, error) {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("证书与私钥无法配对: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return time.Time{}, err
+	}
+	domains, err := normalizeOLSDomains(domain, splitAliases(aliases))
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !time.Now().Before(leaf.NotAfter) {
+		return time.Time{}, errors.New("证书已过期")
+	}
+	return websiteCertificateExpiry(leaf, domains)
+}
+
+// The scheduler needs the expiry even when a previous renewal was missed.
+func websiteRenewalExpiry(certPath, domain string) (time.Time, error) {
 	data, err := os.ReadFile(certPath)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("读取证书文件失败: %w", err)
+		return time.Time{}, err
 	}
-
-	var expiry time.Time
-	found := false
-
-	for rest := data; len(rest) > 0; {
-		block, remaining := pem.Decode(rest)
+	for len(data) > 0 {
+		block, rest := pem.Decode(data)
 		if block == nil {
 			break
 		}
-		rest = remaining
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return websiteCertificateExpiry(leaf, []string{domain})
+	}
+	return time.Time{}, errors.New("未找到站点证书")
+}
 
-		if block.Type == "CERTIFICATE" {
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				continue
-			}
-			if !cert.IsCA {
-				now := time.Now()
-				if now.After(cert.NotAfter) {
-					return time.Time{}, fmt.Errorf("证书已过期（到期: %s）", cert.NotAfter.Format("2006-01-02"))
-				}
-				if now.Before(cert.NotBefore) {
-					return time.Time{}, fmt.Errorf("证书尚未生效（生效: %s）", cert.NotBefore.Format("2006-01-02"))
-				}
-				if err := cert.VerifyHostname(domain); err != nil {
-					matched := false
-					certDomains := cert.DNSNames
-					if len(certDomains) == 0 && cert.Subject.CommonName != "" {
-						certDomains = []string{cert.Subject.CommonName}
-					}
-					for _, san := range certDomains {
-						if san == domain {
-							matched = true
-							break
-						}
-					}
-					if !matched {
-						hint := strings.Join(certDomains, ", ")
-						if hint == "" {
-							hint = "(证书未包含任何域名)"
-						}
-						return time.Time{}, fmt.Errorf("证书与域名 %s 不匹配，证书包含的域名: %s", domain, hint)
-					}
-				}
-				expiry = cert.NotAfter
-				found = true
-			}
+func websiteCertificateExpiry(leaf *x509.Certificate, domains []string) (time.Time, error) {
+	if leaf.IsCA || time.Now().Before(leaf.NotBefore) {
+		return time.Time{}, errors.New("需要已生效的站点证书")
+	}
+	for _, domain := range domains {
+		if err := leaf.VerifyHostname(domain); err != nil {
+			return time.Time{}, fmt.Errorf("证书未覆盖域名 %s: %w", domain, err)
 		}
 	}
-
-	if !found {
-		return time.Time{}, fmt.Errorf("未找到有效的证书内容")
-	}
-
-	return expiry, nil
+	return leaf.NotAfter, nil
 }
 
 func executeRenewSSL(task *Task) TaskResult {
@@ -642,7 +707,7 @@ func executeRenewSSL(task *Task) TaskResult {
 		if !enabled {
 			continue
 		}
-		expiry, certErr := validateCertificate(w.SSLCertPath, w.Domain)
+		expiry, certErr := websiteRenewalExpiry(w.SSLCertPath, w.Domain)
 		if certErr != nil {
 			log.Printf("SSL证书异常 domain=%s: %v", w.Domain, certErr)
 			failed = append(failed, w.Domain+"(证书异常)")
@@ -653,10 +718,6 @@ func executeRenewSSL(task *Task) TaskResult {
 			continue
 		}
 
-		if expiry.Before(now) {
-			failed = append(failed, w.Domain+"(证书已过期)")
-			continue
-		}
 		if !TryAcquireSiteOpLock(w.ID, "ssl_renewal") {
 			failed = append(failed, w.Domain+"(网站正在执行其它维护操作)")
 			continue

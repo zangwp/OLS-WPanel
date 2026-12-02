@@ -57,6 +57,7 @@ func siteBackupMountID(path string) (int, error) {
 		return 0, err
 	}
 	path = filepath.Clean(path)
+	mountID := 0
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
@@ -69,13 +70,13 @@ func siteBackupMountID(path string) (int, error) {
 		}
 		if point == path {
 			id, err := strconv.Atoi(fields[0])
-			if err != nil || id <= 0 {
+			if err != nil || id <= 0 || mountID != 0 {
 				return 0, errors.New("挂载身份未知")
 			}
-			return id, nil
+			mountID = id
 		}
 	}
-	return 0, nil
+	return mountID, nil
 }
 
 func validateSiteBackupUserAndFilesystem(ctx context.Context, site *models.Website) error {
@@ -390,32 +391,77 @@ func inspectSiteBackupExternalWriters(ctx context.Context, site *models.Website,
 	return nil
 }
 
-func mountSiteBackupReadOnly(path string) (int, error) {
+func mountSiteBackupReadOnly(path string, recordIntent func(uint64, string) error) error {
 	if id, err := siteBackupMountID(path); err != nil || id != 0 {
-		return 0, errors.New("只读挂载前发现既有站点挂载")
+		return errors.New("只读挂载前发现既有站点挂载")
 	}
-	if err := unix.Mount(path, path, "", unix.MS_BIND, ""); err != nil {
-		return 0, fmt.Errorf("无法创建受控只读 bind mount，当前 VPS 不支持可靠整站停写: %w", err)
+	target, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("打开网站挂载目标失败: %w", err)
 	}
-	createdID, err := siteBackupMountID(path)
-	if err != nil || createdID <= 0 {
-		return 0, errors.New("本次 bind mount 身份无法确认，保留维护状态待核对")
+	defer unix.Close(target)
+	// Until the detached mount is attached, closing its fd removes it. Once
+	// attached, the already durable unique ID makes its ownership verifiable.
+	detached, err := unix.OpenTree(target, "", unix.AT_EMPTY_PATH|unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	if err != nil {
+		return fmt.Errorf("当前 VPS 无法准备可恢复的只读挂载: %w", err)
 	}
-	if err := unix.Mount("", path, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
-		return 0, errors.Join(err, unmountSiteBackupReadOnly(path, createdID))
+	defer unix.Close(detached)
+	if err = unix.MountSetattr(detached, "", unix.AT_EMPTY_PATH, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY}); err != nil {
+		return fmt.Errorf("设置独立网站挂载只读失败: %w", err)
+	}
+	expectedID, err := siteBackupUniqueMountID(detached, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		return err
+	}
+	bootID, err := siteBackupMountBootID()
+	if err != nil {
+		return err
+	}
+	if err = recordIntent(expectedID, bootID); err != nil {
+		return err
+	}
+	if id, err := siteBackupMountID(path); err != nil || id != 0 {
+		return errors.New("挂载意图保存后发现新的站点挂载")
+	}
+	if err = unix.MoveMount(detached, "", target, "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH); err != nil {
+		return fmt.Errorf("应用网站只读挂载失败: %w", err)
+	}
+	actualID, err := siteBackupUniqueMountID(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil || actualID != expectedID {
+		return errors.New("本次网站只读挂载身份无法确认，网站继续维护")
 	}
 	var stat unix.Statfs_t
-	if err := unix.Statfs(path, &stat); err != nil || stat.Flags&unix.ST_RDONLY == 0 {
-		return 0, errors.Join(errors.New("网站只读挂载未通过内核核验"), unmountSiteBackupReadOnly(path, createdID))
+	if err = unix.Fstatfs(detached, &stat); err != nil || stat.Flags&unix.ST_RDONLY == 0 {
+		return errors.New("网站只读挂载未通过内核核验")
 	}
-	id, err := siteBackupMountID(path)
-	if err != nil || id != createdID {
-		return 0, errors.New("本次只读挂载身份已变化，保留维护状态待核对")
+	return nil
+}
+
+func siteBackupUniqueMountID(fd int, path string, flags int) (uint64, error) {
+	var stat unix.Statx_t
+	if err := unix.Statx(fd, path, flags, unix.STATX_MNT_ID_UNIQUE, &stat); err != nil {
+		return 0, fmt.Errorf("无法查询唯一挂载身份: %w", err)
+	}
+	if stat.Mask&unix.STATX_MNT_ID_UNIQUE == 0 || stat.Mnt_id == 0 {
+		return 0, errors.New("当前内核无法确认唯一挂载身份")
+	}
+	return stat.Mnt_id, nil
+}
+
+func siteBackupMountBootID() (string, error) {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(data))
+	if !validSiteBackupID(id) {
+		return "", errors.New("无法核对内核启动身份")
 	}
 	return id, nil
 }
 
-func unmountSiteBackupReadOnly(path string, expectedID int) error {
+func unmountSiteBackupReadOnly(path string, legacyID int, expectedID uint64, expectedBoot string) error {
 	id, err := siteBackupMountID(path)
 	if err != nil {
 		return err
@@ -423,7 +469,19 @@ func unmountSiteBackupReadOnly(path string, expectedID int) error {
 	if id == 0 {
 		return nil
 	}
-	if expectedID <= 0 || id != expectedID {
+	owned := legacyID > 0 && id == legacyID
+	if expectedID != 0 {
+		bootID, err := siteBackupMountBootID()
+		if err != nil {
+			return err
+		}
+		actualID, err := siteBackupUniqueMountID(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW)
+		if err != nil {
+			return err
+		}
+		owned = actualID == expectedID && bootID == expectedBoot
+	}
+	if !owned {
 		return errors.New("只读挂载身份未持久确认或已变化，拒绝卸载管理员挂载")
 	}
 	if err = unix.Unmount(path, 0); err != nil {

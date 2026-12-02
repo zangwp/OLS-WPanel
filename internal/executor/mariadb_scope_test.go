@@ -41,9 +41,7 @@ func databaseScopeProcess(ctx context.Context, _ string, args ...string) *exec.C
 
 func TestMariaDBCreationGrantsOnlyLiteralSelectedSchema(t *testing.T) {
 	old := runMariaDBManagementCommand
-	runMariaDBManagementCommand = func(name string, args ...string) *exec.Cmd {
-		return databaseScopeProcess(context.Background(), name, args...)
-	}
+	runMariaDBManagementCommand = databaseScopeProcess
 	t.Cleanup(func() { runMariaDBManagementCommand = old })
 	t.Setenv("OLS_DB_SCOPE_HELPER", "1")
 	cfg := &config.Config{}

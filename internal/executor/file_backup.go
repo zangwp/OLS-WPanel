@@ -439,7 +439,7 @@ func createFullFileArchiveContext(ctx context.Context, webRoot, target string, e
 	args = append(args, excludes...)
 	args = append(args, "-C", filepath.Dir(webRoot), filepath.Base(webRoot))
 	cmd := exec.CommandContext(ctx, "tar", args...)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return nil
@@ -463,7 +463,7 @@ func createIncrementalFileArchiveContext(ctx context.Context, uploadsDir, stampF
 		ctx = context.Background()
 	}
 	checkCmd := exec.CommandContext(ctx, "find", uploadsDir, "-newer", stampFile, "-type", "f")
-	configureBackupCommandCancellation(checkCmd)
+	configureProcessGroupCancellation(checkCmd)
 	files, err := checkCmd.CombinedOutput()
 	if err != nil {
 		if contextErr := fileBackupContextError(ctx, "扫描增量文件"); contextErr != nil {
@@ -478,7 +478,7 @@ func createIncrementalFileArchiveContext(ctx context.Context, uploadsDir, stampF
 		return false, nil
 	}
 	cmd := exec.CommandContext(ctx, "tar", "-czf", target, "--verbatim-files-from", "-T", "-")
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	cmd.Stdin = bytes.NewReader(files)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -503,7 +503,7 @@ func verifyFileBackupArchiveContext(ctx context.Context, path string) error {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "tar", "-tzf", path)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -683,7 +683,7 @@ func checkDiskSpaceContext(ctx context.Context, backupDir string, minFree int64)
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "df", "-B1", backupDir)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		if contextErr := fileBackupContextError(ctx, "检查备份磁盘空间"); contextErr != nil {

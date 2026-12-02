@@ -970,6 +970,8 @@ function fileManager() {
             const cb = this.clipboard;
             const target = this.locationSnapshot();
             const names = [...cb.names];
+            if (cb.action === 'cut' && String(cb.site_id) !== String(target.siteID) &&
+                !await confirmModal(t('files.cross_site_move_confirm'))) return;
             const apiPath = cb.action === 'cut' ? '/files/move' : '/files/copy';
             const pasteRequest = async (conflictPolicy = '') => {
                 return await api(apiPath, {

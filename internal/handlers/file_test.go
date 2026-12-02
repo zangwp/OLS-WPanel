@@ -3,6 +3,7 @@ package handlers
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -193,6 +194,39 @@ func TestRenameRejectsPathAndExistingTarget(t *testing.T) {
 	}
 }
 
+func TestSaveFileAtomicallyKeepsOldContentUntilPublish(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "upload.txt")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	copyErr := errors.New("interrupted upload")
+	err := saveFileAtomically(0, root, target, func(dst io.Writer) error {
+		if _, err := io.WriteString(dst, "partial"); err != nil {
+			return err
+		}
+		return copyErr
+	})
+	if !errors.Is(err, copyErr) {
+		t.Fatalf("failed upload error = %v", err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "old" {
+		t.Fatalf("failed upload changed destination: %q, %v", data, err)
+	}
+	if err := saveFileAtomically(0, root, target, func(dst io.Writer) error {
+		_, err := io.WriteString(dst, "new")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "new" {
+		t.Fatalf("successful upload content = %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected upload staging entries: %v, %v", entries, err)
+	}
+}
+
 func TestUploadSessionIDIsStableForResume(t *testing.T) {
 	session := uploadSession{
 		Filename:     "backup.zip",
@@ -224,15 +258,40 @@ func TestUploadChunkTrackingIgnoresMetadataAndFindsMissingChunks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Truncate(filepath.Join(dir, "chunk-0"), uploadChunkSize); err != nil {
+		t.Fatal(err)
+	}
+	session := uploadSession{TotalChunks: 3, FileSize: 2*uploadChunkSize + 1}
 
-	completed := completedUploadChunks(dir, 3)
+	completed := completedUploadChunks(dir, session)
 	if !reflect.DeepEqual(completed, []int{0, 2}) {
 		t.Fatalf("completed chunks = %v, want [0 2]", completed)
 	}
 
-	missing := missingUploadChunks(dir, 3)
+	missing := missingUploadChunks(dir, session)
 	if !reflect.DeepEqual(missing, []int{1}) {
 		t.Fatalf("missing chunks = %v, want [1]", missing)
+	}
+}
+
+func TestUploadMergeKeepsExistingTargetIfStoredChunkSizeChanged(t *testing.T) {
+	chunks := t.TempDir()
+	if err := os.WriteFile(filepath.Join(chunks, "chunk-0"), []byte("short"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	targetRoot := t.TempDir()
+	target := filepath.Join(targetRoot, "upload.txt")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := uploadSession{TotalChunks: 1, FileSize: 10}
+	if err := saveFileAtomically(0, targetRoot, target, func(dst io.Writer) error {
+		return mergeUploadChunks(chunks, session, dst)
+	}); err == nil {
+		t.Fatal("merge succeeded with an incomplete chunk")
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "old" {
+		t.Fatalf("failed merge changed destination: %q, %v", data, err)
 	}
 }
 
@@ -357,8 +416,12 @@ func TestExtractTarGzArchive(t *testing.T) {
 	writeTarGz(t, archivePath, map[string]string{
 		"wp-content/uploads/readme.txt": "ok",
 	})
+	archive, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	conflicts, err := checkTarArchive(archivePath, "tar.gz", base, base, false, nil)
+	conflicts, err := checkTarArchive(bytes.NewReader(archive), archivePath, "tar.gz", base, base, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +429,7 @@ func TestExtractTarGzArchive(t *testing.T) {
 		t.Fatalf("conflicts = %v, want none", conflicts)
 	}
 
-	if err := extractTarArchive(archivePath, "tar.gz", base, base, nil); err != nil {
+	if err := extractTarArchive(bytes.NewReader(archive), archivePath, "tar.gz", base, base, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(base, "wp-content", "uploads", "readme.txt"))
@@ -377,7 +440,7 @@ func TestExtractTarGzArchive(t *testing.T) {
 		t.Fatalf("extracted content = %q, want ok", string(data))
 	}
 
-	conflicts, err = checkTarArchive(archivePath, "tar.gz", base, base, false, nil)
+	conflicts, err = checkTarArchive(bytes.NewReader(archive), archivePath, "tar.gz", base, base, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,8 +455,12 @@ func TestTarArchiveRejectsPathTraversal(t *testing.T) {
 	writeTarGz(t, archivePath, map[string]string{
 		"../escape.txt": "bad",
 	})
+	archive, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if _, err := checkTarArchive(archivePath, "tar.gz", base, base, false, nil); err == nil {
+	if _, err := checkTarArchive(bytes.NewReader(archive), archivePath, "tar.gz", base, base, false, nil); err == nil {
 		t.Fatal("expected path traversal archive to be rejected")
 	}
 }
@@ -686,7 +753,7 @@ func TestCopyFileOrDirOverwriteMergesDirectoryAndKeepsExtraTargetFiles(t *testin
 		t.Fatal(err)
 	}
 
-	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, true); err != nil {
+	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, nil, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -724,7 +791,7 @@ func TestCopyFileOrDirWithoutOverwriteRejectsExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, false); err == nil {
+	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, nil, false); err == nil {
 		t.Fatal("copyFileOrDirWithOverwrite without overwrite error = nil, want error")
 	}
 	data, err := os.ReadFile(dest)
@@ -748,7 +815,7 @@ func TestCopyFileOrDirOverwriteRejectsDirectoryOntoFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, true); err == nil {
+	if err := copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, nil, true); err == nil {
 		t.Fatal("copyFileOrDirWithOverwrite directory onto file error = nil, want error")
 	}
 }
@@ -891,7 +958,7 @@ func TestWriteZIPArchivePreservesExistingTargetOnFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := writeZIPArchive(ctx, target, root, root, []string{source}); !errors.Is(err, context.Canceled) {
+	if err := writeZIPArchive(ctx, 0, target, root, root, []string{source}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writeZIPArchive error = %v, want context canceled", err)
 	}
 	data, err := os.ReadFile(target)
@@ -910,7 +977,7 @@ func TestWriteZIPArchiveCreatesReadableArchive(t *testing.T) {
 	if err := os.WriteFile(source, []byte("hello"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeZIPArchive(context.Background(), target, root, root, []string{source}); err != nil {
+	if err := writeZIPArchive(context.Background(), 0, target, root, root, []string{source}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(target)
@@ -946,7 +1013,7 @@ func TestExtractFileAtomicallyPreservesExistingTargetOnReadFailure(t *testing.T)
 		t.Fatal(err)
 	}
 	src := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("read failed")))
-	if err := extractFileAtomically(target, src); err == nil {
+	if err := extractFileAtomically(root, target, nil, true, nil, src); err == nil {
 		t.Fatal("extractFileAtomically error = nil, want read failure")
 	}
 	data, err := os.ReadFile(target)
@@ -955,6 +1022,28 @@ func TestExtractFileAtomicallyPreservesExistingTargetOnReadFailure(t *testing.T)
 	}
 	if string(data) != "old" {
 		t.Fatalf("target changed to %q", data)
+	}
+}
+
+func TestExtractFileAtomicallyKeepsWordPressConfigPrivate(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "wp-config.php")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	owner := func(file *os.File) error { return file.Chown(os.Geteuid(), os.Getegid()) }
+	if err := extractFileAtomically(root, target, owner, true, nil, strings.NewReader("new")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("extracted wp-config.php mode = %o, want 0600", info.Mode().Perm())
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "new" {
+		t.Fatalf("extracted content = %q, %v", data, err)
 	}
 }
 
@@ -990,4 +1079,8 @@ func writeTarGz(t *testing.T, path string, files map[string]string) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func copyFileOrDir(srcBase, destBase, src, dest string) error {
+	return copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, nil, false)
 }

@@ -2396,6 +2396,7 @@ func (h *WebsiteHandler) InstallPluginStatus(c *gin.Context) {
 	}
 
 	status := "unknown"
+	retirementPending := false
 	if executor.TryAcquireSiteOpLock(id, "companion_status") {
 		defer executor.ReleaseSiteOpLock(id)
 		site = getWebsiteByID(id)
@@ -2404,7 +2405,12 @@ func (h *WebsiteHandler) InstallPluginStatus(c *gin.Context) {
 			err = database.GetDB().QueryRow(`SELECT EXISTS(SELECT 1 FROM site_migration_locks WHERE (site_id=? OR domain=?) AND status='active')`, id, site.Domain).Scan(&migration)
 			if err == nil && !migration {
 				status = executor.CompanionPluginStatus(c.Request.Context(), config.AppConfig, site)
-				if status == "installed" {
+				if status == "not_installed" {
+					err = database.GetDB().QueryRowContext(c.Request.Context(), `SELECT (COALESCE(plugin_api_key,'')<>'' OR ssl_export_enabled<>0) FROM websites WHERE id=?`, id).Scan(&retirementPending)
+					if err != nil {
+						status = "unknown"
+					}
+				} else if status == "installed" {
 					var pluginAPIKey string
 					if err = database.GetDB().QueryRow("SELECT plugin_api_key FROM websites WHERE id=?", id).Scan(&pluginAPIKey); err != nil {
 						status = "unknown"
@@ -2421,8 +2427,9 @@ func (h *WebsiteHandler) InstallPluginStatus(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
-		"status":      status,
-		"plugin_path": "wp-content/plugins/ols-wpanel-optimizer/",
+		"status":             status,
+		"retirement_pending": retirementPending,
+		"plugin_path":        "wp-content/plugins/ols-wpanel-optimizer/",
 	}))
 }
 
@@ -3084,12 +3091,11 @@ func (h *WebsiteHandler) ReinstallWordPress(c *gin.Context) {
 	var req struct {
 		CleanDefaults      bool `json:"clean_defaults"`
 		RemoveUnusedThemes bool `json:"remove_unused_themes"`
-		EnableRedisCache   bool `json:"enable_redis_cache"`
 	}
 	c.ShouldBindJSON(&req)
 
 	if err := executor.ReinstallWordPress(c.Request.Context(), webRoot, dbName, dbUser, systemUser, cfg,
-		req.CleanDefaults, req.RemoveUnusedThemes, req.EnableRedisCache); err != nil {
+		req.CleanDefaults, req.RemoveUnusedThemes); err != nil {
 		log.Printf("WordPress 重装失败 site=%d: %v", id, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(reinstallWordPressErrorMessage(err)))
 		return
@@ -3116,6 +3122,17 @@ func reinstallWordPressErrorMessage(err error) string {
 		"网站目录路径不在允许目录内",
 		"创建临时网站目录失败",
 		"WordPress 部署失败",
+		"读取旧站数据库配置失败",
+		"网站不满足受控停写条件",
+		"WordPress 当前数据库账户或密码无法通过本机连接核验",
+		"网站停写失败",
+		"重装前数据库备份失败",
+		"重装前数据库备份校验失败",
+		"保存旧网站目录失败",
+		"重装失败，已恢复原网站文件和数据库",
+		"重装中断，网站仍处于维护状态，请在备份总览恢复维护",
+		"重装已保存，网站仍处于维护状态，请在备份总览恢复维护",
+		"重装回滚未完成，已保留恢复数据",
 		"删除旧数据库失败",
 		"重建数据库失败",
 		"生成 wp-config.php 失败",

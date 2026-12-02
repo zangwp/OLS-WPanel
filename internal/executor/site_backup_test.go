@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +34,38 @@ func TestSiteBackupRecoveryPhasesAreOperationSpecific(t *testing.T) {
 		if got := safeSiteBackupRecoveryPhase(tc.operation, tc.phase); got != tc.safe {
 			t.Fatalf("%s/%s safe=%v", tc.operation, tc.phase, got)
 		}
+	}
+}
+
+func TestSiteBackupSQLStreamsCompleteLargeInputAndRejectsTruncatedOutput(t *testing.T) {
+	helperMode := os.Getenv("OLS_WPANEL_TEST_SITE_BACKUP_SQL")
+	if helperMode != "" {
+		if received, err := io.Copy(io.Discard, os.Stdin); err != nil || received != (1<<20)+2 {
+			os.Exit(1)
+		}
+		if helperMode == "truncate" {
+			_, _ = os.Stdout.Write(bytes.Repeat([]byte("x"), (8<<20)+1))
+		}
+		os.Exit(0)
+	}
+	oldCommand := siteBackupSQLCommand
+	t.Cleanup(func() { siteBackupSQLCommand = oldCommand })
+	siteBackupSQLCommand = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		for _, arg := range args {
+			if arg == "-e" || len(arg) > 4096 {
+				t.Fatalf("SQL supplied through process arguments")
+			}
+		}
+		return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSiteBackupSQLStreamsCompleteLargeInputAndRejectsTruncatedOutput$")
+	}
+	query := strings.Repeat("x", 1<<20)
+	t.Setenv("OLS_WPANEL_TEST_SITE_BACKUP_SQL", "receive")
+	if _, err := runSiteBackupSQL(context.Background(), "fixture-only", query); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OLS_WPANEL_TEST_SITE_BACKUP_SQL", "truncate")
+	if _, err := runSiteBackupSQL(context.Background(), "fixture-only", query); err == nil {
+		t.Fatal("truncated result was treated as a complete SQL response")
 	}
 }
 
@@ -413,9 +447,16 @@ func TestSiteBackupRestoreKeepsReadOnlyUntilPreparedAndRollsBackBoth(t *testing.
 			siteBackupLockTables = func(context.Context, *models.Website, string) (siteBackupReadLocker, error) {
 				return &siteBackupFixtureReadLock{}, nil
 			}
-			siteBackupMountReadOnly = func(string) (int, error) { readOnly = true; return 42, nil }
-			siteBackupUnmountReadOnly = func(_ string, id int) error {
-				if id != 42 || !prepared {
+			const mountBoot = "cb6f311c-fc8b-46c9-8788-c964a00318da"
+			siteBackupMountReadOnly = func(_ string, record func(uint64, string) error) error {
+				if err := record(42, mountBoot); err != nil {
+					return err
+				}
+				readOnly = true
+				return nil
+			}
+			siteBackupUnmountReadOnly = func(_ string, legacy int, id uint64, boot string) error {
+				if legacy != 0 || id != 42 || boot != mountBoot || !prepared {
 					t.Fatal("root released before complete staging")
 				}
 				readOnly = false

@@ -260,7 +260,7 @@
             </div>
             <div x-show="site.site_type === 'wordpress'" class="mb-4 space-y-2">
 
-                <button x-show="['installed','inactive','update_available','config_missing'].includes(pluginStatus)" @click="retireOptimizer()" :disabled="pluginInstalling || site.file_lock_enabled || !!maintenance.window_id" class="btn-secondary text-sm">{{t .Lang "website.optimizer_retire"}}</button>
+                <button x-show="['installed','inactive','update_available','config_missing'].includes(pluginStatus) || optimizerRetirementPending" @click="retireOptimizer()" :disabled="pluginInstalling || (site.file_lock_enabled && !optimizerRetirementPending) || !!maintenance.window_id" class="btn-secondary text-sm"><span x-show="!optimizerRetirementPending">{{t .Lang "website.optimizer_retire"}}</span><span x-show="optimizerRetirementPending">{{t .Lang "website.optimizer_revoke"}}</span></button>
 
             </div>
             <p x-show="site.file_lock_enabled" class="text-xs text-yellow-300 mb-3">{{t .Lang "website.file_lock_enabled_notice"}}</p>
@@ -996,7 +996,7 @@ function websiteDetail() {
         fileLockPreview: null,
         fileLockPreviewLoading: false,
         pluginStatus: 'unknown',
-        pluginStatusLoading: false,
+        pluginStatusLoading: false, optimizerRetirementPending: false,
         pluginInstalling: false,
         cacheRuntime: { status_known: false, plugin_status: 'unknown', plugin_version: '', page_cache_enabled: false, server_cache_state: 'unknown', server_cache_reason: 'config_unavailable', server_cache_configured: null, redis_object_cache_configured: false, redis_host: '', redis_port: 0, redis_database: 0 },
         cacheStatusFailed: false,
@@ -1842,11 +1842,15 @@ function websiteDetail() {
         async fetchPluginStatus() {
             if (!this.site || this.site.site_type !== 'wordpress' || this.pluginStatusLoading) return;
             this.pluginStatusLoading = true;
+            this.optimizerRetirementPending = false;
             this.pluginStatus = 'unknown';
             try {
                 const r = await api('/websites/' + this.site.id + '/install-plugin/status');
                 const statuses = ['not_installed', 'inactive', 'installed', 'update_available', 'config_missing', 'unknown'];
-                if (r.success && statuses.includes(r.data?.status)) this.pluginStatus = r.data.status;
+                if (r.success && statuses.includes(r.data?.status)) {
+                    this.pluginStatus = r.data.status;
+                    this.optimizerRetirementPending = r.data.retirement_pending === true;
+                }
             } catch(e) {
                 this.pluginStatus = 'unknown';
             } finally {
@@ -1854,11 +1858,11 @@ function websiteDetail() {
             }
         },
         async retireOptimizer() {
-            if (!await confirmModal(t('website.optimizer_retire_confirm'))) return;
+            if (!await confirmModal(t(this.optimizerRetirementPending ? 'website.optimizer_revoke_confirm' : 'website.optimizer_retire_confirm'))) return;
             this.pluginInstalling = true;
             try {
-                await api('/websites/' + this.site.id + '/retire-optimizer', {method:'POST', timeout:130000});
-                showToast(t('website.optimizer_retire_done'), 'success');
+                const result = await api('/websites/' + this.site.id + '/retire-optimizer', {method:'POST', timeout:130000});
+                showToast(t(result.data?.archive ? 'website.optimizer_retire_done' : 'website.optimizer_revoke_done'), 'success');
                 await this.fetchPluginStatus();
             } catch (e) { showToast(e.message, 'error'); }
             finally { this.pluginInstalling = false; }

@@ -14,6 +14,7 @@ import (
 var (
 	listWebsiteSiteBackups        = executor.ListSiteBackups
 	hasWebsiteSiteBackupArtifacts = executor.HasSiteBackupArtifacts
+	countWebsiteSiteBackupRecords = executor.CountSiteBackupRecoveryRecords
 )
 
 type websiteSiteBackupUsage struct {
@@ -66,15 +67,12 @@ func collectWebsiteSiteBackupUsage(ctx context.Context, site *models.Website) (w
 			usage.SiteBackupAttentionCount++
 		}
 	}
-	for _, subdir := range []string{"site-sets", "site-operations"} {
-		dir := filepath.Join(root, site.Domain, subdir)
-		info, err := os.Lstat(dir)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return usage, err
-		}
+	usage.SiteBackupUnrecognizedCount, err = countWebsiteSiteBackupRecords(ctx, site)
+	if err != nil {
+		return usage, err
+	}
+	dir := filepath.Join(root, site.Domain, "site-sets")
+	if info, err := os.Lstat(dir); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return usage, errors.New("整站备份目录不是安全的真实目录")
 		}
@@ -83,12 +81,12 @@ func collectWebsiteSiteBackupUsage(ctx context.Context, site *models.Website) (w
 			return usage, err
 		}
 		for _, entry := range entries {
-			// Recovery-operation records and their safety copies intentionally
-			// remain outside the downloadable backup-point list.
-			if subdir == "site-operations" || !known[entry.Name()] || !entry.IsDir() {
+			if !known[entry.Name()] || !entry.IsDir() {
 				usage.SiteBackupUnrecognizedCount++
 			}
 		}
+	} else if !os.IsNotExist(err) {
+		return usage, err
 	}
 	if err := ctx.Err(); err != nil {
 		return usage, err

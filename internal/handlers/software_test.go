@@ -11,8 +11,8 @@ import (
 
 func TestFindPHPIniValueSkipsComments(t *testing.T) {
 	content := "; memory_limit = 128M\n# memory_limit = 192M\nmemory_limit = 256M\n"
-	if got := findPHPIniValue(content, "memory_limit"); got != "256M" {
-		t.Fatalf("findPHPIniValue() = %q, want 256M", got)
+	if got := executor.PHPIniValue(content, "memory_limit"); got != "256M" {
+		t.Fatalf("executor.PHPIniValue() = %q, want 256M", got)
 	}
 }
 

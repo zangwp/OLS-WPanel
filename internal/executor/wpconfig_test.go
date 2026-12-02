@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -235,5 +236,77 @@ func TestFixWPConfigCredentialsLintFailurePreservesOriginal(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != original {
 		t.Fatalf("original changed: %q err=%v", got, err)
+	}
+}
+
+func TestManagedPHPDetectsParentChangedDuringLint(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "plugins")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "test.php")
+	if err := os.WriteFile(path, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	old := lintManagedPHPFile
+	t.Cleanup(func() { lintManagedPHPFile = old })
+	lintManagedPHPFile = func(content string) error {
+		if content != "<?php return;" {
+			t.Fatal("different content was linted")
+		}
+		if err := os.Rename(dir, filepath.Join(root, "moved")); err != nil {
+			t.Fatal(err)
+		}
+		return os.Mkdir(dir, 0755)
+	}
+	if err := writeManagedPHPFile(root, path, []byte("<?php return;"), 0644); err == nil {
+		t.Fatal("published after the parent directory changed")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("published to new directory", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "moved", "test.php")); err != nil || string(data) != "original" {
+		t.Fatalf("original changed: %q %v", data, err)
+	}
+}
+
+func TestCacheActivatorPreservesOtherMUPlugins(t *testing.T) {
+	root := t.TempDir()
+	mu := filepath.Join(root, "wp-content", "mu-plugins")
+	if err := os.MkdirAll(mu, 0755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(mu, "independent.php")
+	if err := os.WriteFile(other, []byte("existing"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(other, 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Stat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLiteSpeedCacheActivator(root, current.Username); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid, err := fileOwnerIDs(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualUID, actualGID, err := fileOwnerIDs(after)
+	if err != nil || uid != actualUID || gid != actualGID || before.Mode() != after.Mode() || !os.SameFile(before, after) {
+		t.Fatalf("unrelated MU plugin altered: %v", err)
 	}
 }

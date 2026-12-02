@@ -125,7 +125,7 @@ func TestApplyWPPasswordResetModeWriteFails(t *testing.T) {
 
 func TestApplyWPPasswordResetModeChownFails(t *testing.T) {
 	root := t.TempDir()
-	// An unknown system user must surface the ChownSitePath lookup error.
+	// An unknown system user must surface the ownership lookup error.
 	if err := ApplyWPPasswordResetMode(root, "no-such-system-user-xyz-12345", PasswordResetModeAll); err == nil {
 		t.Fatalf("expected error when system user does not exist")
 	}
