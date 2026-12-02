@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/models"
 )
@@ -48,8 +49,12 @@ func TestSiteBackupThawPreservesMaintenanceFingerprintAcrossTemplateUpgrade(t *t
 				f.manifest.OriginalVHost = "original vhost"
 				f.manifest.VHostPath = filepath.Join(t.TempDir(), "site.conf")
 				f.site.OLSVHostConfigPath = f.manifest.VHostPath
-				f.manifest.MaintenanceRoot = t.TempDir()
 				f.manifest.Marker = "a31a9b36-2d77-4d82-8f55-b64fe66f4474"
+				pageRoot, err := createSiteBackupMaintenancePage(filepath.Dir(f.site.WebRoot), f.manifest.Marker)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.manifest.MaintenanceRoot = pageRoot
 				maintenance := legacySiteBackupMaintenanceFixture(f.site, f.manifest.MaintenanceRoot, f.manifest.Marker, shape == "legacy metadata")
 				if shape == "current" {
 					var err error
@@ -114,6 +119,7 @@ func TestSiteBackupThawPreservesMaintenanceFingerprintAcrossTemplateUpgrade(t *t
 					t.Fatalf("first thaw error = %v", err)
 				}
 				assertFullRestoreFile(t, f.manifest.VHostPath, maintenance)
+				assertFullRestoreFile(t, filepath.Join(pageRoot, "maintenance.html"), "Website backup maintenance. "+f.manifest.Marker)
 				data, err := os.ReadFile(filepath.Join(f.dir, "manifest.json"))
 				if err != nil {
 					t.Fatal(err)
@@ -130,6 +136,9 @@ func TestSiteBackupThawPreservesMaintenanceFingerprintAcrossTemplateUpgrade(t *t
 					t.Fatal(err)
 				}
 				assertFullRestoreFile(t, f.manifest.VHostPath, f.manifest.OriginalVHost)
+				if _, err := os.Lstat(pageRoot); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("successful recovery retained its temporary page: %v", err)
+				}
 				var status string
 				if err := database.DB.QueryRow("SELECT status FROM websites WHERE id=1").Scan(&status); err != nil || status != "active" || locks != 1 || unlocks != 2 || f.manifest.MaintenanceVHostSHA256 != fingerprint {
 					t.Fatalf("retry status=%s locks=%d unlocks=%d error=%v", status, locks, unlocks, err)
@@ -173,4 +182,75 @@ func TestSiteBackupThawRejectsUnknownMaintenanceFingerprintBeforeUnlock(t *testi
 			}
 		})
 	}
+}
+
+func TestSiteBackupMaintenancePageRequiresInactiveVHost(t *testing.T) {
+	f, m, _ := siteBackupPairedFixture(t)
+	previous := config.AppConfig
+	t.Cleanup(func() { config.AppConfig = previous })
+	cfg := &config.Config{}
+	cfg.Paths.OLSVHostsEnabled = t.TempDir()
+	config.AppConfig = cfg
+	f.site.OLSVHostConfigPath = filepath.Join(t.TempDir(), "site.conf")
+	writeTestFile(t, f.site.OLSVHostConfigPath, "original vhost")
+	m.Marker = "a31a9b36-2d77-4d82-8f55-b64fe66f4474"
+	var err error
+	m.MaintenanceRoot, err = createSiteBackupMaintenancePage(filepath.Dir(f.site.WebRoot), m.Marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := olsVHostEnabledPath(cfg, f.site.OLSVHostConfigPath, f.site.Domain)
+	writeTestFile(t, enabled, "docRoot "+m.MaintenanceRoot)
+	if err := removeUnusedSiteBackupMaintenancePage(f.site, m); err == nil {
+		t.Fatal("cleanup removed the page still used by the enabled vhost")
+	}
+	assertFullRestoreFile(t, filepath.Join(m.MaintenanceRoot, "maintenance.html"), "Website backup maintenance. "+m.Marker)
+	writeTestFile(t, enabled, "original vhost")
+	if err := removeUnusedSiteBackupMaintenancePage(f.site, m); err != nil {
+		t.Fatal(err)
+	}
+	f.site.WebRoot = filepath.Join(t.TempDir(), "renamed")
+	if err := removeUnusedSiteBackupMaintenancePage(f.site, m); err != nil {
+		t.Fatalf("cleanup of an old completed journal must be idempotent: %v", err)
+	}
+}
+
+func TestSiteBackupFreezeDiscardsUnpublishedMaintenancePage(t *testing.T) {
+	f, m, _ := siteBackupPairedFixture(t)
+	originalConfig, originalSQL := config.AppConfig, siteBackupSQL
+	originalValidate, originalPersist := siteBackupValidateFilesystem, siteBackupPersistManifest
+	t.Cleanup(func() {
+		config.AppConfig, siteBackupSQL = originalConfig, originalSQL
+		siteBackupValidateFilesystem, siteBackupPersistManifest = originalValidate, originalPersist
+	})
+	cfg := &config.Config{}
+	cfg.Paths.OLSVHostsAvailable, cfg.Paths.OLSVHostsEnabled = t.TempDir(), t.TempDir()
+	config.AppConfig = cfg
+	f.site.OLSVHostConfigPath = filepath.Join(cfg.Paths.OLSVHostsAvailable, "site.conf")
+	writeTestFile(t, f.site.OLSVHostConfigPath, "original vhost")
+	if err := os.Symlink(f.site.OLSVHostConfigPath, olsVHostEnabledPath(cfg, f.site.OLSVHostConfigPath, f.site.Domain)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.DB.Exec("CREATE TABLE cron_jobs(id INTEGER,site_id INTEGER,run_as_user TEXT,task_type TEXT,command TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	siteBackupValidateFilesystem = func(context.Context, *models.Website) error { return nil }
+	siteBackupSQL = func(_ context.Context, _ string, query string) (string, error) {
+		if strings.Contains(query, "mysql.global_priv") {
+			return "localhost\tfalse", nil
+		}
+		return "0", nil
+	}
+	want := errors.New("journal write failed")
+	siteBackupPersistManifest = func(string, *models.SiteBackupManifest) error { return want }
+	if _, err := beginSiteBackupFreeze(context.Background(), f.site, m, f.dir, f.password); !errors.Is(err, want) {
+		t.Fatalf("expected a failure before maintenance, got %v", err)
+	}
+	if m.MaintenanceRoot == "" {
+		t.Fatal("fixture did not create the maintenance page")
+	}
+	if _, err := os.Lstat(m.MaintenanceRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed preparation leaked its page directory: %v", err)
+	}
+	assertFullRestoreFile(t, f.site.OLSVHostConfigPath, "original vhost")
 }

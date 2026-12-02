@@ -491,6 +491,11 @@ func DeleteSiteBackup(ctx context.Context, site *models.Website, id string) erro
 	if readErr == nil && manifest.RequiresAttention {
 		return errors.New("该集合仍记录待处理的恢复现场，不能自动删除安全副本")
 	}
+	if readErr == nil && manifest.MaintenanceRoot != "" {
+		releaseWriter := lockSiteVHostWrite(site.ID)
+		defer releaseWriter()
+		cleanupUnusedSiteBackupMaintenancePage(site, manifest)
+	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}

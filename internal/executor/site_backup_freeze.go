@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -361,17 +362,20 @@ func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *
 	manifest.OriginalVHost = string(old)
 	manifest.VHostPath = path
 	manifest.Marker = uuid.NewString()
-	maintenanceRoot, err := os.MkdirTemp(filepath.Dir(site.WebRoot), ".ols-wpanel-site-maintenance-")
+	maintenanceRoot, err := createSiteBackupMaintenancePage(filepath.Dir(site.WebRoot), manifest.Marker)
 	if err != nil {
 		locks.Close()
 		return nil, err
 	}
 	manifest.MaintenanceRoot = maintenanceRoot
-	if err = os.Chmod(maintenanceRoot, 0755); err == nil {
-		err = os.WriteFile(filepath.Join(maintenanceRoot, "maintenance.html"), []byte("Website backup maintenance. "+manifest.Marker), 0644)
-	}
-	content, renderErr := renderSiteBackupMaintenance(site, maintenanceRoot, manifest.Marker)
-	if err = errors.Join(err, renderErr); err != nil {
+	keepPage := false
+	defer func() {
+		if !keepPage {
+			cleanupUnusedSiteBackupMaintenancePage(f.site, manifest)
+		}
+	}()
+	content, err := renderSiteBackupMaintenance(site, maintenanceRoot, manifest.Marker)
+	if err != nil {
 		locks.Close()
 		return nil, err
 	}
@@ -391,14 +395,25 @@ func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *
 	}
 	result, err := database.GetDB().ExecContext(ctx, `UPDATE websites SET status='backup_maintenance',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND domain=? AND web_root=? AND db_name=? AND db_user=?`, site.ID, originalStatus, site.Domain, site.WebRoot, site.DBName, site.DBUser)
 	if err != nil {
+		// A database error can leave the commit outcome uncertain.
+		check, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var status string
+		keepPage = databaseStatusForSite(check, site.ID, &status) != nil || status == string(models.StatusBackupMaintenance)
 		locks.Close()
 		return nil, err
 	}
-	changed, _ := result.RowsAffected()
+	changed, err := result.RowsAffected()
+	if err != nil {
+		keepPage = true
+		locks.Close()
+		return nil, err
+	}
 	if changed != 1 {
 		locks.Close()
 		return nil, errors.New("网站状态已变化，未进入维护")
 	}
+	keepPage = true
 	// After the durable gate, any ambiguous failure retains an attention journal
 	// and requires explicit recovery. Never reopen live traffic in a defer.
 	if paused {
@@ -757,7 +772,72 @@ func (f *siteBackupFreeze) thaw(ctx context.Context) error {
 	}
 	f.manifest.DBAccountLocked = false
 	f.manifest.RequiresAttention = false
+	cleanupUnusedSiteBackupMaintenancePage(f.site, f.manifest)
 	return nil
+}
+
+// A cleanup failure after thaw must not rerun the database unlock or put a
+// live site back into maintenance. Unknown directory contents are retained.
+func cleanupUnusedSiteBackupMaintenancePage(site *models.Website, manifest *models.SiteBackupManifest) {
+	if err := removeUnusedSiteBackupMaintenancePage(site, manifest); err != nil {
+		log.Printf("整站维护页清理未完成 site=%d path=%s: %v", site.ID, manifest.MaintenanceRoot, err)
+	}
+}
+
+func removeUnusedSiteBackupMaintenancePage(site *models.Website, manifest *models.SiteBackupManifest) error {
+	root := manifest.MaintenanceRoot
+	if root == "" {
+		return nil
+	}
+	if _, err := os.Lstat(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	parent := filepath.Dir(site.WebRoot)
+	suffix, matches := strings.CutPrefix(filepath.Base(root), siteMaintenanceRootPrefix)
+	if !matches || suffix == "" || strings.Trim(suffix, "0123456789") != "" || !filepath.IsAbs(root) ||
+		root != filepath.Clean(root) || filepath.Dir(root) != parent || root == site.WebRoot ||
+		!validSiteBackupID(manifest.Marker) || site.WebRoot != manifest.WebRoot {
+		return errors.New("维护页目录与网站或维护标记不符")
+	}
+	if err := fileRestoreNoSymlinkDirectories(parent); err != nil {
+		return err
+	}
+	uid := uint32(os.Geteuid())
+	if err := validateOwnedDirectory(parent, uid); err != nil {
+		return err
+	}
+	if err := validateOwnedDirectory(root, uid); err != nil {
+		return err
+	}
+	paths := []string{site.OLSVHostConfigPath}
+	if cfg := config.AppConfig; cfg != nil && cfg.Paths.OLSVHostsEnabled != "" {
+		enabled := olsVHostEnabledPath(cfg, site.OLSVHostConfigPath, site.Domain)
+		if _, err := os.Lstat(enabled); err == nil {
+			paths = append(paths, enabled)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return errors.New("无法核对网站配置与维护页目录")
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(content), root) {
+			return errors.New("网站配置仍引用此维护页目录")
+		}
+	}
+	return removeSiteBackupMaintenancePage(root, manifest.Marker)
 }
 
 func (f *siteBackupFreeze) close() {

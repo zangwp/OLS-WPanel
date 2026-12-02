@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/zangwp/OLS-WPanel/internal/database"
+	"github.com/zangwp/OLS-WPanel/internal/filelock"
 )
 
 var errScheduledWorkNotAllowed = errors.New("网站当前不允许运行自动任务")
@@ -360,7 +361,7 @@ func (lock *fileBackupLock) Close() error {
 		return nil
 	}
 	lock.closed = true
-	unlockErr := releaseFileBackupKernelLock(lock.file)
+	unlockErr := filelock.Unlock(lock.file)
 	closeErr := lock.file.Close()
 	if unlockErr != nil {
 		return unlockErr
@@ -398,7 +399,7 @@ func acquireFileBackupLock(ctx context.Context, lockPath string) (*fileBackupLoc
 	waitCtx, cancel := context.WithTimeout(ctx, fileBackupLockWaitTimeout)
 	defer cancel()
 	for {
-		locked, lockErr := tryFileBackupKernelLock(file)
+		locked, lockErr := filelock.Exclusive(file, false)
 		if lockErr != nil {
 			_ = file.Close()
 			return nil, fmt.Errorf("获取备份锁失败: %w", lockErr)

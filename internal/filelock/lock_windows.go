@@ -1,6 +1,6 @@
 //go:build windows
 
-package executor
+package filelock
 
 import (
 	"errors"
@@ -9,14 +9,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func tryFileBackupKernelLock(file *os.File) (bool, error) {
+func Exclusive(file *os.File, wait bool) (bool, error) {
 	if file == nil {
 		return false, os.ErrInvalid
 	}
 	overlapped := &windows.Overlapped{}
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK)
+	if !wait {
+		flags |= windows.LOCKFILE_FAIL_IMMEDIATELY
+	}
 	err := windows.LockFileEx(
 		windows.Handle(file.Fd()),
-		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		flags,
 		0,
 		1,
 		0,
@@ -31,7 +35,7 @@ func tryFileBackupKernelLock(file *os.File) (bool, error) {
 	return false, err
 }
 
-func releaseFileBackupKernelLock(file *os.File) error {
+func Unlock(file *os.File) error {
 	if file == nil {
 		return nil
 	}

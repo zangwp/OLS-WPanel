@@ -1,14 +1,20 @@
 package database
 
 import (
+	"bufio"
 	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/zangwp/OLS-WPanel/internal/filelock"
 )
 
 func setupPanelBackupTestDB(t *testing.T) (string, *sql.DB) {
@@ -204,7 +210,7 @@ func TestBackupDatabaseFailureOnlyCleansItsReservedFile(t *testing.T) {
 		t.Fatalf("closed database should fail: path=%q error=%v", path, err)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != len(snapshots) {
+	if err != nil || len(entries) != len(snapshots)+1 {
 		t.Fatalf("failed backup left a new file or removed an existing one: entries=%v error=%v", entries, err)
 	}
 	for path, before := range snapshots {
@@ -236,16 +242,190 @@ func TestBackupDirectorySyncFailurePreservesVerifiedCopies(t *testing.T) {
 		t.Fatalf("reported successful backup after sync failure: %q, %v", result, err)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) != 3 {
 		t.Fatalf("existing and newly linked snapshots should remain: %v, %v", entries, err)
 	}
 	for _, entry := range entries {
+		if entry.Name() == backupStageLock {
+			continue
+		}
 		if err := VerifyDBBackup(filepath.Join(dir, entry.Name())); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if got := panelBackupSample(t, old); got != "original" {
 		t.Fatalf("previous backup = %q", got)
+	}
+}
+
+func TestPanelBackupReclaimsInterruptedSnapshot(t *testing.T) {
+	const childDir = "OLS_WPANEL_TEST_BACKUP_CRASH_DIR"
+	if dir := os.Getenv(childDir); dir != "" {
+		var err error
+		DB, err = sql.Open("sqlite", filepath.Join(filepath.Dir(dir), "source.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = backupDatabaseAt(dir, time.Now(), func(path string) error {
+			if path == dir {
+				fmt.Println("snapshot published")
+				_, err := io.Copy(io.Discard, os.Stdin)
+				return err
+			}
+			return syncBackupDirectory(path)
+		})
+		t.Fatalf("expected this process to be interrupted: %v", err)
+	}
+	dir, db := setupPanelBackupTestDB(t)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	untouched := []string{".panel-backup-12345678", ".ols-wpanel-snapshot-foreign.db"}
+	for _, name := range untouched {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPanelBackupReclaimsInterruptedSnapshot$")
+	cmd.Env = append(os.Environ(), childDir+"="+dir)
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "snapshot published" {
+		t.Fatalf("worker did not reach publication: %q %v", line, err)
+	}
+	lease, err := os.OpenFile(filepath.Join(dir, backupStageLock), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, err := filelock.Exclusive(lease, false)
+	lease.Close()
+	if err != nil || locked {
+		t.Fatalf("active snapshot was available to another writer: locked=%v err=%v", locked, err)
+	}
+	before, err := ListDBBackups(dir)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("published backup: %v %v", before, err)
+	}
+	published := filepath.Join(dir, before[0].Filename)
+	finalInfo, err := os.Stat(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := filepath.Glob(filepath.Join(dir, ".ols-wpanel-snapshot-*.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained string
+	for _, path := range staged {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(finalInfo, info) {
+			retained = path
+		}
+	}
+	if retained == "" {
+		t.Fatal("worker had no staged link at interruption point")
+	}
+	if _, err := db.Exec("UPDATE sample SET value='after retry'"); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		path string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		path, err := BackupDatabase(dir)
+		done <- result{path, err}
+	}()
+	select {
+	case got := <-done:
+		t.Fatalf("second backup finished while first worker held its reservation: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("snapshot worker was not interrupted")
+	}
+	var retry result
+	select {
+	case retry = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("backup did not resume after worker exit")
+	}
+	if retry.err != nil {
+		t.Fatal(retry.err)
+	}
+	if _, err := os.Lstat(retained); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged link still present after retry: %v", err)
+	}
+	if panelBackupSample(t, retry.path) != "after retry" || panelBackupSample(t, published) != "original" {
+		t.Fatal("retry changed the published backup or failed to generate a new snapshot")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2+len(untouched)+1 {
+		t.Fatalf("unexpected files after retry: %v %v", entries, err)
+	}
+	for _, name := range untouched {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != "keep" {
+			t.Fatalf("unrelated file changed: %s %q %v", name, got, err)
+		}
+	}
+}
+
+func TestPanelBackupReservationRetriesAfterShortWrite(t *testing.T) {
+	dir, _ := setupPanelBackupTestDB(t)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishBackupStageReservation(dir, func(f *os.File) error {
+		if _, err := io.WriteString(f, backupStageHeader+"123"); err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write was accepted: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("published a partial reservation: %v %v", entries, err)
+	}
+	if _, err := BackupDatabase(dir); err != nil {
+		t.Fatalf("could not retry after a short write: %v", err)
+	}
+	path := filepath.Join(dir, backupStageLock)
+	const foreign = "unrecognized reservation\n"
+	if err := os.WriteFile(path, []byte(foreign), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BackupDatabase(dir); err == nil {
+		t.Fatal("accepted an unrecognized reservation")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != foreign {
+		t.Fatalf("changed an unrecognized reservation: %q %v", got, err)
 	}
 }
 

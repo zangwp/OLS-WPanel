@@ -1,6 +1,6 @@
 //go:build !windows
 
-package executor
+package filelock
 
 import (
 	"errors"
@@ -8,11 +8,15 @@ import (
 	"syscall"
 )
 
-func tryFileBackupKernelLock(file *os.File) (bool, error) {
+func Exclusive(file *os.File, wait bool) (bool, error) {
 	if file == nil {
 		return false, os.ErrInvalid
 	}
-	err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	flags := syscall.LOCK_EX
+	if !wait {
+		flags |= syscall.LOCK_NB
+	}
+	err := syscall.Flock(int(file.Fd()), flags)
 	if err == nil {
 		return true, nil
 	}
@@ -22,7 +26,7 @@ func tryFileBackupKernelLock(file *os.File) (bool, error) {
 	return false, err
 }
 
-func releaseFileBackupKernelLock(file *os.File) error {
+func Unlock(file *os.File) error {
 	if file == nil {
 		return nil
 	}

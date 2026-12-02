@@ -28,11 +28,15 @@ func backupDatabaseAt(backupDir string, now time.Time, syncDir func(string) erro
 		return "", fmt.Errorf("创建备份目录失败: %w", err)
 	}
 
-	file, err := os.CreateTemp(backupDir, ".panel-backup-*")
+	staged, lock, err := acquireBackupStage(backupDir)
+	if err != nil {
+		return "", fmt.Errorf("准备面板备份暂存文件失败: %w", err)
+	}
+	defer lock.Close()
+	file, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", fmt.Errorf("创建备份临时文件失败: %w", err)
 	}
-	staged := file.Name()
 	defer os.Remove(staged)
 	if err := file.Close(); err != nil {
 		return "", err

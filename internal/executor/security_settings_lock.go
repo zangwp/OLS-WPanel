@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+
+	"github.com/zangwp/OLS-WPanel/internal/filelock"
 )
 
 var ErrSecuritySettingsBusy = errors.New("另一个安全设置或官方网段刷新正在执行，请稍后重试")
@@ -46,7 +48,7 @@ func acquireSecuritySettingsProcessLock(db *sql.DB) (func() error, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开安全设置锁失败: %w", err)
 	}
-	locked, err := tryFileBackupKernelLock(file)
+	locked, err := filelock.Exclusive(file, false)
 	if err != nil || !locked {
 		_ = file.Close()
 		if err != nil {
@@ -59,7 +61,7 @@ func acquireSecuritySettingsProcessLock(db *sql.DB) (func() error, error) {
 	var closeErr error
 	return func() error {
 		once.Do(func() {
-			closeErr = errors.Join(releaseFileBackupKernelLock(file), file.Close())
+			closeErr = errors.Join(filelock.Unlock(file), file.Close())
 		})
 		return closeErr
 	}, nil

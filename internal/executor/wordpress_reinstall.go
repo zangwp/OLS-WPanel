@@ -469,6 +469,7 @@ func removeWordPressReinstallArtifacts(site *models.Website, manifest *models.Si
 	if err = verifySiteBackupParentDirectories(dir); err != nil {
 		return err
 	}
+	cleanupUnusedSiteBackupMaintenancePage(site, manifest)
 	workspace := wordPressReinstallWorkspace(site, manifest.ID)
 	// The workspace has no site-writable ancestors and was allocated as root.
 	// Its retained old or staged tree is never removed before resolving maintenance.
