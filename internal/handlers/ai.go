@@ -35,6 +35,7 @@ const (
 type AIHandler struct{}
 
 func (h *AIHandler) GetSettings(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	settings, err := loadAISettings()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(i18n.TE(c.Request, "ai_settings.load_failed")))
@@ -46,17 +47,27 @@ func (h *AIHandler) GetSettings(c *gin.Context) {
 }
 
 func (h *AIHandler) SaveSettings(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var req models.AISettingsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "common.invalid_params")))
 		return
 	}
-	settings, err := normalizeAISettingsRequest(req, true, i18n.LangFromRequest(c.Request))
+	current, err := loadAISettings()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(i18n.TE(c.Request, "ai_settings.load_failed")))
+		return
+	}
+	settings, err := normalizeAISettingsRequest(req, current, i18n.LangFromRequest(c.Request))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 		return
 	}
-	if err := saveAISettings(settings); err != nil {
+	if err := saveAISettings(settings, current); err != nil {
+		if errors.Is(err, errAICredentialsChanged) {
+			c.JSON(http.StatusConflict, models.ErrorResponse(i18n.TE(c.Request, "ai_settings.credentials_changed")))
+			return
+		}
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(i18n.TE(c.Request, "ai_settings.save_failed")))
 		return
 	}
@@ -85,13 +96,10 @@ func (h *AIHandler) Test(c *gin.Context) {
 			APIKey:         req.APIKey,
 			TimeoutSeconds: req.TimeoutSeconds,
 		}
-		normalized, err := normalizeAISettingsRequest(tmp, false, i18n.LangFromRequest(c.Request))
+		normalized, err := normalizeAISettingsRequest(tmp, settings, i18n.LangFromRequest(c.Request))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 			return
-		}
-		if normalized.APIKey == "" {
-			normalized.APIKey = settings.APIKey
 		}
 		settings = normalized
 	}
@@ -514,7 +522,7 @@ func loadAISettings() (*models.AISettings, error) {
 	return &settings, nil
 }
 
-func normalizeAISettingsRequest(req models.AISettingsRequest, preserveExistingKey bool, lang string) (*models.AISettings, error) {
+func normalizeAISettingsRequest(req models.AISettingsRequest, current *models.AISettings, lang string) (*models.AISettings, error) {
 	provider := strings.TrimSpace(req.Provider)
 	if provider == "" {
 		provider = "deepseek"
@@ -549,10 +557,11 @@ func normalizeAISettingsRequest(req models.AISettingsRequest, preserveExistingKe
 		timeout = aiProviderMaxTimeoutSeconds
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
-	if preserveExistingKey && (apiKey == "" || strings.Contains(apiKey, "...")) {
-		if current, err := loadAISettings(); err == nil {
-			apiKey = current.APIKey
+	if current != nil && current.APIKey != "" && (apiKey == "" || apiKey == maskAIKey(current.APIKey)) {
+		if provider != current.Provider || baseURL != strings.TrimRight(strings.TrimSpace(current.BaseURL), "/") {
+			return nil, errors.New(i18n.T(lang, "ai_settings.new_endpoint_key_required"))
 		}
+		apiKey = current.APIKey
 	}
 	return &models.AISettings{
 		Enabled:        req.Enabled,
@@ -565,25 +574,27 @@ func normalizeAISettingsRequest(req models.AISettingsRequest, preserveExistingKe
 	}, nil
 }
 
-func saveAISettings(settings *models.AISettings) error {
+var errAICredentialsChanged = errors.New("AI credentials changed")
+
+func saveAISettings(settings, current *models.AISettings) error {
 	enabled := 0
 	if settings.Enabled {
 		enabled = 1
 	}
 	res, err := database.GetDB().Exec(`UPDATE ai_settings
 		SET enabled = ?, provider = ?, base_url = ?, model = ?, api_key = ?, timeout_seconds = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE id = 1`, enabled, settings.Provider, settings.BaseURL, settings.Model, settings.APIKey, settings.TimeoutSeconds)
+		WHERE id = 1 AND provider = ? AND base_url = ? AND api_key = ?`,
+		enabled, settings.Provider, settings.BaseURL, settings.Model, settings.APIKey, settings.TimeoutSeconds,
+		current.Provider, current.BaseURL, current.APIKey)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := database.GetDB().Exec("INSERT OR IGNORE INTO ai_settings (id) VALUES (1)"); err != nil {
-			return err
-		}
-		_, err = database.GetDB().Exec(`UPDATE ai_settings
-			SET enabled = ?, provider = ?, base_url = ?, model = ?, api_key = ?, timeout_seconds = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE id = 1`, enabled, settings.Provider, settings.BaseURL, settings.Model, settings.APIKey, settings.TimeoutSeconds)
+	n, err := res.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if n != 1 {
+		return errAICredentialsChanged
 	}
 	return nil
 }

@@ -453,7 +453,7 @@ func allowedWordPressURL(u *url.URL) bool {
 // whose path does not end in .zip; the actual archive is validated later by
 // snapshotValidateAndSealPluginPackage, so a .zip path suffix is not required
 // here. SSRF containment rests on the dial-time IP check in
-// wpPluginUpdateDialContext plus that content validation, not on the URL shape.
+// dialPublicOutboundAddress. The archive content is validated separately.
 func allowedWPUpdateExternalURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || (u.Port() != "" && u.Port() != "443") || u.User != nil || u.Fragment != "" {
 		return false
@@ -467,16 +467,9 @@ func allowedWPUpdateExternalURL(u *url.URL) bool {
 	if net.ParseIP(host) != nil {
 		return false
 	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return false
-	}
-	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-			return false
-		}
-	}
-	return true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return checkPublicOutboundHost(ctx, host) == nil
 }
 
 // allowedWPUpdatePackageURL accepts WordPress.org package URLs and vendor
@@ -486,37 +479,14 @@ func allowedWPUpdatePackageURL(u *url.URL) bool {
 	return allowedWordPressURL(u) || allowedWPUpdateExternalURL(u)
 }
 
-// wpPluginUpdateDialContext validates the destination IP at connection time,
-// preventing DNS rebinding attacks that could bypass the pre-flight host/URL
-// checks. A vendor-controlled download_url could resolve to a public IP during
-// the pre-flight check and to an internal address (e.g. the cloud metadata
-// endpoint 169.254.169.254) at dial time; checking here on every connection,
-// including each redirect, closes that TOCTOU window. This mirrors the
-// safeWebhookClient pattern in executor/webhook.go.
-func wpPluginUpdateDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return nil, err
-	}
-	for _, ip := range ips {
-		if isBlockedIP(ip) {
-			return nil, fmt.Errorf("wp update download: 目标 IP 被禁止: %s", ip.String())
-		}
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return dialer.DialContext(ctx, network, addr)
-}
-
 // wpPluginUpdateDownloadClient is the HTTP client used to download plugin/theme
 // packages. Its redirect policy accepts WordPress.org and vendor external URLs,
 // and every connection re-validates the resolved IP to block DNS rebinding.
 func wpPluginUpdateDownloadClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = wpPluginUpdateDialContext
+	// The client must connect directly to the destination whose addresses it checks.
+	transport.Proxy = nil
+	transport.DialContext = dialPublicOutboundAddress
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	transport.ResponseHeaderTimeout = 15 * time.Second
 	client := &http.Client{Transport: transport, Timeout: wpPackageDownloadHTTPTimeout}
@@ -524,6 +494,8 @@ func wpPluginUpdateDownloadClient() *http.Client {
 		if len(via) >= 5 || !allowedWPUpdatePackageURL(req.URL) {
 			return errors.New("redirect rejected")
 		}
+		// Vendor download URLs can carry the site's license key.
+		req.Header.Del("Referer")
 		return nil
 	}
 	return client

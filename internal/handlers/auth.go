@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -67,6 +68,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	).Scan(&adminID, &hash)
 
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			accountSecurityUnavailable(c)
+			return
+		}
 		// Run a dummy verification to reduce timing differences.
 		bcrypt.CompareHashAndPassword([]byte("$2a$12$vI8aWBnW3fID.ZQ4/zo1G.q1lRps.9cGLcZEiGDMVr5yUP1KUOYTa"), []byte(req.Password))
 		if !h.recordLoginFailure(c, req.Username) {
@@ -95,10 +100,16 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			return
 		}
 		if _, err := h.MFA.Verify(c.Request.Context(), adminID, req.Code, h.mfaAudit(c, req.Username)); err != nil {
-			if !h.recordLoginFailure(c, req.Username) {
+			if errors.Is(err, accountsecurity.ErrInvalidCode) && !h.recordLoginFailure(c, req.Username) {
 				return
 			}
 			h.mfaError(c, err)
+			return
+		}
+	}
+	if h.Tracker != nil {
+		if err := h.Tracker.ClearAttempts(c.ClientIP()); err != nil {
+			accountSecurityUnavailable(c)
 			return
 		}
 	}
@@ -106,10 +117,6 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		log.Printf("account security: failed to record successful login: %v", err)
 		h.mfaError(c, nil)
 		return
-	}
-
-	if h.Tracker != nil {
-		h.Tracker.ClearAttempts(c.ClientIP())
 	}
 
 	session := middleware.GlobalSessionStore.CreateWithMetadata(req.Username, c.ClientIP(), c.Request.UserAgent())
@@ -139,17 +146,30 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 }
 
 func (h *AuthHandler) recordLoginFailure(c *gin.Context, username string) bool {
-	if h.Tracker != nil {
-		h.Tracker.RecordAttempt(c.ClientIP(), "web_login")
-	}
+	counted := h.countAuthenticationFailure(c)
 	if h.Audit == nil {
-		h.mfaError(c, nil)
+		if counted {
+			h.mfaError(c, nil)
+		}
 		return false
 	}
 	if _, err := h.Audit.Record(c.Request.Context(), requestAuditEvent(c, username, "login_failure")); err != nil {
 		log.Printf("account security: failed login audit unavailable: %v", err)
-		h.mfaError(c, nil)
+		if counted {
+			h.mfaError(c, nil)
+		}
 		return false
+	}
+	return counted
+}
+
+func (h *AuthHandler) countAuthenticationFailure(c *gin.Context) bool {
+	if h.Tracker != nil {
+		if err := h.Tracker.RecordAttempt(c.ClientIP(), "web_login"); err != nil {
+			log.Printf("account security: failed to record login attempt: %v", err)
+			accountSecurityUnavailable(c)
+			return false
+		}
 	}
 	return true
 }

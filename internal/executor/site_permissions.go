@@ -1004,7 +1004,7 @@ func openSitePermissionFile(root *os.Root, name string, flags int) (*os.File, er
 	if !info.Mode().IsRegular() && (name == "wp-config.php" || !info.IsDir()) {
 		return nil, fmt.Errorf("unexpected file type: %s", name)
 	}
-	f, err := root.OpenFile(name, flags|sitePermissionOpenFlags, 0)
+	f, err := root.OpenFile(name, flags|noFollowNonblockFlags, 0)
 	if err != nil {
 		return nil, err
 	}

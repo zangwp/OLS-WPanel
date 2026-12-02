@@ -61,8 +61,8 @@ func TestPublicTelemetryIPPolicy(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.ip, func(t *testing.T) {
-			if got := isPublicTelemetryIP(netip.MustParseAddr(tc.ip)); got != tc.want {
-				t.Fatalf("isPublicTelemetryIP(%s) = %v, want %v", tc.ip, got, tc.want)
+			if got := isPublicOutboundIP(netip.MustParseAddr(tc.ip)); got != tc.want {
+				t.Fatalf("isPublicOutboundIP(%s) = %v, want %v", tc.ip, got, tc.want)
 			}
 		})
 	}
@@ -74,7 +74,7 @@ func TestTelemetryDialRejectsReservedAddress(t *testing.T) {
 		"198.18.0.1:443",
 		"[2001:db8::1]:443",
 	} {
-		if conn, err := dialPublicTelemetryAddress(context.Background(), "tcp", address); err == nil {
+		if conn, err := dialPublicOutboundAddress(context.Background(), "tcp", address); err == nil {
 			conn.Close()
 			t.Errorf("reserved dial address %q accepted", address)
 		}

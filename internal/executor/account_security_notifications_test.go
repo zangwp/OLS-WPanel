@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/smtp"
 	"path/filepath"
 	"strings"
@@ -138,14 +139,14 @@ func TestAccountNotificationSMTPRejectAfterDataIsNotSuccess(t *testing.T) {
 }
 
 func TestAccountNotificationWebhookCheckedDualStackFallback(t *testing.T) {
-	ips := []net.IPAddr{{IP: net.ParseIP("2606:4700:4700::1111")}, {IP: net.ParseIP("1.1.1.1")}}
+	ips := []netip.Addr{netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("1.1.1.1")}
 	var attempted []string
 	client, peer := net.Pipe()
 	defer client.Close()
 	defer peer.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	conn, err := dialSafeWebhookAddresses(ctx, "tcp", "443", ips, func(got context.Context, network, addr string) (net.Conn, error) {
+	conn, err := dialResolvedPublicAddresses(ctx, "tcp", "443", ips, func(got context.Context, network, addr string) (net.Conn, error) {
 		if got != ctx {
 			t.Fatal("address fallback lost shared deadline")
 		}
@@ -159,7 +160,7 @@ func TestAccountNotificationWebhookCheckedDualStackFallback(t *testing.T) {
 		t.Fatalf("checked address fallback failed: %v %v", attempted, err)
 	}
 	called := false
-	_, err = dialSafeWebhookAddresses(ctx, "tcp", "443", append(ips, net.IPAddr{IP: net.ParseIP("127.0.0.1")}), func(context.Context, string, string) (net.Conn, error) { called = true; return nil, nil })
+	_, err = dialResolvedPublicAddresses(ctx, "tcp", "443", append(ips, netip.MustParseAddr("127.0.0.1")), func(context.Context, string, string) (net.Conn, error) { called = true; return nil, nil })
 	if err == nil || called {
 		t.Fatal("mixed public/private DNS response permitted dialing")
 	}

@@ -42,6 +42,26 @@ func TestUpdateSettingsRevokesAllSessionsAfterUsernameChange(t *testing.T) {
 	requireSessions(t, []string{first, second}, false)
 }
 
+func TestUpdateSettingsChangesRestoredAdminWithNondefaultID(t *testing.T) {
+	first, second := setupSettingsSessionTest(t)
+	db := database.GetDB()
+	if _, err := db.Exec("UPDATE admin_users SET id=7 WHERE username='admin'"); err != nil {
+		t.Fatal(err)
+	}
+	response := updateSystemSetting(t, `{"username":"renamed-admin","old_password":"old-password","new_password":"new-password"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body)
+	}
+	var username, hash string
+	if err := db.QueryRow("SELECT username, password_hash FROM admin_users WHERE id=7").Scan(&username, &hash); err != nil {
+		t.Fatal(err)
+	}
+	if username != "renamed-admin" || bcrypt.CompareHashAndPassword([]byte(hash), []byte("new-password")) != nil {
+		t.Fatal("restored administrator credentials did not change")
+	}
+	requireSessions(t, []string{first, second}, false)
+}
+
 func TestUpdateSettingsRequiresCurrentPasswordBeforeUsernameChange(t *testing.T) {
 	first, second := setupSettingsSessionTest(t)
 	recorder := updateSystemSetting(t, `{"username":"renamed-admin"}`)

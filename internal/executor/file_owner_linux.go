@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-const sitePermissionOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+const noFollowNonblockFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 
 func sitePermissionHasMultipleLinks(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)

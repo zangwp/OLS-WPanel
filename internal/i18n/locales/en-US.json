@@ -914,7 +914,10 @@
     "type_system_update": "System update available",
     "type_website_expiry": "Website expiring soon",
     "webhook_config_saved": "Webhook settings saved",
-    "webhook_url_help": "Saving a valid URL enables Webhook automatically. Clear the URL and save to disable it.",
+    "webhook_url_help": "Save a URL to enable delivery. Leave the field blank to keep a saved URL.",
+    "clear_saved_password": "Clear the saved password (leave the field blank to keep it)",
+    "smtp_changed_credentials": "Enter the password again or clear the saved password when changing the SMTP server, port, encryption, or sender account.",
+    "clear_saved_webhook": "Clear the saved webhook URL and disable delivery",
     "webhook_url_required": "Please enter webhook URL",
     "sender_email_help": "Enter the complete sender email address. Use the password or authorization code belonging to this mailbox.",
     "admin_email_help": "The email address that receives alerts. It can be the same as the sender address."
@@ -3365,6 +3368,8 @@
   "Content-Type": "Content- Type",
   "ai_settings": {
     "invalid_provider": "Invalid provider",
+    "new_endpoint_key_required": "Enter the API key for the new provider or Base URL.",
+    "credentials_changed": "The saved AI credentials changed. Reload the settings before saving again.",
     "load_failed": "Load failed",
     "save_failed": "Save failed"
   },

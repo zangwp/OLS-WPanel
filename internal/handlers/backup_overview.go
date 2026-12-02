@@ -213,12 +213,12 @@ func ReconcileBackupStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"updated": updated}))
 }
 
-// localFileExists uses only local stat. Only os.IsNotExist means missing;
-// treat permission and I/O errors as present to avoid false missing-file reports.
+// Only regular files can be downloaded. Treat unknown I/O errors as present
+// so the overview doesn't incorrectly report that a backup has been removed.
 func localFileExists(path string) bool {
-	_, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err == nil {
-		return true
+		return info.Mode().IsRegular()
 	}
 	if os.IsNotExist(err) {
 		return false

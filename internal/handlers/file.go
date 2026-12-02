@@ -352,6 +352,47 @@ func openManagedFileRoot(basePath string) (*os.Root, error) {
 	return root, nil
 }
 
+func resolveManagedFileTarget(basePath, targetPath string) (*os.Root, string, error) {
+	root, err := openManagedFileRoot(basePath)
+	if err != nil {
+		return nil, "", err
+	}
+	name, err := resolvedFilePathWithin(root, targetPath)
+	if err != nil {
+		root.Close()
+		return nil, "", err
+	}
+	return root, name, nil
+}
+
+func openManagedFileDirectory(basePath, targetPath string) (*os.Root, error) {
+	root, name, err := resolveManagedFileTarget(basePath, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.OpenRoot(name)
+}
+
+func statManagedFile(basePath, targetPath string) (os.FileInfo, error) {
+	root, name, err := resolveManagedFileTarget(basePath, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Stat(name)
+}
+
+// OpenRoot requires a directory even if the queued name changed during a walk.
+func openDirectoryStream(root *os.Root, name string) (*os.File, error) {
+	dir, err := root.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return dir.Open(".")
+}
+
 func (parent *fileMutationParent) close() {
 	parent.dir.Close()
 	parent.root.Close()
@@ -843,7 +884,13 @@ func (h *FileHandler) List(c *gin.Context) {
 		return
 	}
 
-	dir, err := os.Open(fullPath)
+	root, err := openManagedFileDirectory(basePath, fullPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取目录失败"))
+		return
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
 	if err != nil {
 		log.Printf("读取目录失败 path=%s: %v", fullPath, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取目录失败"))
@@ -904,20 +951,12 @@ func (h *FileHandler) DirectorySize(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse(i18n.TE(c.Request, "files.directory_size_symlink")))
 		return
 	}
-	resolvedTarget, err := filepath.EvalSymlinks(targetPath)
+	root, err := openManagedFileDirectory(basePath, targetPath)
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse(i18n.TE(c.Request, "files.directory_size_not_found")))
-		return
-	}
-	if !isPathWithin(basePath, resolvedTarget) {
-		c.JSON(http.StatusForbidden, models.ErrorResponse(i18n.TE(c.Request, "files.path_out_of_bounds")))
-		return
-	}
-	info, err := os.Stat(resolvedTarget)
-	if err != nil || !info.IsDir() {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "files.directory_size_not_directory")))
 		return
 	}
+	defer root.Close()
 
 	select {
 	case directorySizeSlots <- struct{}{}:
@@ -929,7 +968,7 @@ func (h *FileHandler) DirectorySize(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), directorySizeTimeout)
 	defer cancel()
-	size, err := calculateDirectorySize(ctx, resolvedTarget)
+	size, err := calculateDirectorySize(ctx, root)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			c.JSON(http.StatusGatewayTimeout, models.ErrorResponse(i18n.TE(c.Request, "files.directory_size_timeout")))
@@ -967,9 +1006,9 @@ func pathContainsSymlinkBelowRoot(basePath, targetPath string) (bool, error) {
 	return false, nil
 }
 
-func calculateDirectorySize(ctx context.Context, root string) (int64, error) {
+func calculateDirectorySize(ctx context.Context, root *os.Root) (int64, error) {
 	var total int64
-	directories := []string{root}
+	directories := []string{"."}
 	for len(directories) > 0 {
 		select {
 		case <-ctx.Done():
@@ -979,7 +1018,7 @@ func calculateDirectorySize(ctx context.Context, root string) (int64, error) {
 
 		dirPath := directories[len(directories)-1]
 		directories = directories[:len(directories)-1]
-		dir, err := os.Open(dirPath)
+		dir, err := openDirectoryStream(root, dirPath)
 		if err != nil {
 			return 0, err
 		}
@@ -1351,6 +1390,10 @@ func openRootRegularFile(root *os.Root, name string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openCheckedRegularFile(root, name, info)
+}
+
+func openCheckedRegularFile(root *os.Root, name string, info os.FileInfo) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("不是普通文件")
 	}
@@ -1388,7 +1431,7 @@ func (h *FileHandler) Download(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
 		return
 	}
-	root, err := os.OpenRoot(basePath)
+	root, err := openManagedFileRoot(basePath)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("文件不存在"))
 		return
@@ -1441,7 +1484,7 @@ func (h *FileHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("不能删除根目录"))
 		return
 	}
-	root, err := os.OpenRoot(basePath)
+	root, err := openManagedFileRoot(basePath)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
 		return
@@ -1564,7 +1607,7 @@ func (h *FileHandler) Permissions(c *gin.Context) {
 		return
 	}
 
-	info, err := os.Stat(fullPath)
+	info, err := statManagedFile(basePath, fullPath)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
 		return
@@ -1671,13 +1714,12 @@ func (h *FileHandler) Compress(c *gin.Context) {
 		return
 	}
 
-	info, err := os.Stat(fullPath)
-	if err != nil {
+	if _, err := statManagedFile(basePath, fullPath); err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
 		return
 	}
 
-	zipName := info.Name() + ".zip"
+	zipName := filepath.Base(fullPath) + ".zip"
 	zipPath := filepath.Join(filepath.Dir(fullPath), zipName)
 	if !isPathWithin(basePath, zipPath) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("压缩文件名非法"))

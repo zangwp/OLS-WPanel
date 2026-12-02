@@ -5,40 +5,14 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/middleware"
 	"github.com/zangwp/OLS-WPanel/internal/models"
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 	"golang.org/x/crypto/bcrypt"
 )
-
-// Replace the complete credential pair in one write; a partial write must never
-// leave the gateway username changed while retaining an unintended password.
-func writeAccountConfig(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".account-config-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(0600); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
-}
 
 func (h *SettingsHandler) updateBasicAuthAccount(c *gin.Context, req settingsUpdateRequest) bool {
 	fail := func(message string) bool {
@@ -83,7 +57,12 @@ func (h *SettingsHandler) updateBasicAuthAccount(c *gin.Context, req settingsUpd
 	if !usernameOK || !hashOK || username == "" || hash == "" {
 		return fail("入口认证配置格式无效")
 	}
-	tx, err := h.Auth.DB.BeginTx(c.Request.Context(), nil)
+	conn, err := h.Auth.DB.Conn(c.Request.Context())
+	if err != nil {
+		return fail("启动账户更新失败")
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(c.Request.Context(), nil)
 	if err != nil {
 		return fail("启动账户更新失败")
 	}
@@ -91,13 +70,13 @@ func (h *SettingsHandler) updateBasicAuthAccount(c *gin.Context, req settingsUpd
 	if _, err = h.Auth.Audit.RecordTx(c.Request.Context(), tx, requestAuditEvent(c, c.GetString("session_username"), "credentials_changed")); err != nil {
 		return fail("安全审计暂不可用，凭据未更改")
 	}
-	if err = writeAccountConfig(h.configPath(), updated); err != nil {
+	if err = config.WriteAccountConfig(h.configPath(), updated); err != nil {
 		log.Printf("account configuration write failed: %v", err)
 		return fail("写入入口认证配置失败")
 	}
 	credentials := config.BasicAuthConfig{Username: username, PasswordHash: hash}
-	if err = tx.Commit(); err != nil {
-		if rollbackErr := writeAccountConfig(h.configPath(), original); rollbackErr != nil {
+	if err = sqlitefile.CommitOnConn(conn, tx); err != nil {
+		if rollbackErr := config.WriteAccountConfig(h.configPath(), original); rollbackErr != nil {
 			// Keep live and on-disk credentials aligned when filesystem recovery fails.
 			config.AppConfig.SetBasicAuthCredentials(credentials)
 			log.Printf("account configuration rollback failed: %v", rollbackErr)
@@ -105,6 +84,7 @@ func (h *SettingsHandler) updateBasicAuthAccount(c *gin.Context, req settingsUpd
 		}
 		return fail("审计提交失败，入口认证配置已恢复")
 	}
+	_ = conn.Close()
 	config.AppConfig.SetBasicAuthCredentials(credentials)
 	token, _ := c.Cookie("wp_session")
 	middleware.GlobalSessionStore.DeleteOthers(c.GetString("session_username"), token)

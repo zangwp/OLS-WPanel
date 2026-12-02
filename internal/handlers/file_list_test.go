@@ -163,7 +163,12 @@ func TestBoundedFileListAndSearchUseRealDirectoryWithDifferentBudgets(t *testing
 	if err != nil || search.Truncated || len(search.Files) != 1 || search.Total != 1 {
 		t.Fatalf("specific search cannot recover from list budget: %+v %v", search, err)
 	}
-	entries, err := readSearchDirectory(context.Background(), root, 2)
+	managed, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer managed.Close()
+	entries, err := readSearchDirectory(context.Background(), managed, ".", 2)
 	if err != nil || len(entries) != 3 {
 		t.Fatalf("bounded search allocation=%d err=%v", len(entries), err)
 	}

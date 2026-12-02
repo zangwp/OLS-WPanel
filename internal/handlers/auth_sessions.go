@@ -126,17 +126,18 @@ func (h *AuthHandler) GetSecurityNotifications(c *gin.Context) {
 }
 
 func (h *AuthHandler) SetSecurityNotifications(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := bindAccountRequest(c, &req); err != nil || req.Enabled == nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "auth.invalid_security_request")))
+		return
+	}
 	unlock := LockAccountAuthentication()
 	defer unlock()
 	username, _, ok := sessionIdentity(c)
 	if !ok {
-		return
-	}
-	var req struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Enabled == nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "auth.invalid_security_request")))
 		return
 	}
 	if err := h.Audit.SetNotificationsEnabled(c.Request.Context(), username, *req.Enabled, requestAuditEvent(c, username, "notifications_changed")); err != nil {

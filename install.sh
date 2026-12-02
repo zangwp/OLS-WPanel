@@ -3337,6 +3337,35 @@ if ! $REPAIR_MODE; then
 		log_error "cron安装后 /etc/cron.d 身份不安全，拒绝继续"
 fi
 
+# Generate usable login credentials before changing service configuration or the database password.
+generate_bcrypt_hash() {
+    local password="$1" hash="" pattern='^\$2[aby]\$12\$[./A-Za-z0-9]{53}$'
+    if [[ -x /usr/local/lsws/lsphp85/bin/php ]]; then
+        hash=$(printf '%s' "$password" | /usr/local/lsws/lsphp85/bin/php -r \
+            '$password = stream_get_contents(STDIN); echo password_hash($password, PASSWORD_BCRYPT, ["cost" => 12]);' \
+            2>/dev/null) || hash=""
+    fi
+    if [[ ! "$hash" =~ $pattern ]] && command -v python3 &>/dev/null; then
+        hash=$(printf '%s' "$password" | python3 -c \
+            'import bcrypt, sys; print(bcrypt.hashpw(sys.stdin.buffer.read(), bcrypt.gensalt(12)).decode())' \
+            2>/dev/null) || hash=""
+    fi
+    [[ "$hash" =~ $pattern ]] || return 1
+    printf '%s' "$hash"
+}
+
+if ! $REPAIR_MODE; then
+    PANEL_SUFFIX=$(head -c 20 /dev/urandom | sha256sum | head -c 8)
+    BASIC_USER="admin"
+    BASIC_PASS=$(head -c 12 /dev/urandom | base64 | head -c 16)
+    WEB_USER="wpadmin"
+    WEB_PASS=$(head -c 12 /dev/urandom | base64 | head -c 16)
+    BASIC_HASH=$(generate_bcrypt_hash "$BASIC_PASS") || log_error "无法生成入口认证密码哈希，请检查 LSPHP 或 Python bcrypt 后重试"
+    WEB_HASH=$(generate_bcrypt_hash "$WEB_PASS") || log_error "无法生成面板登录密码哈希，请检查 LSPHP 或 Python bcrypt 后重试"
+else
+    log_info "repair模式保留现有登录凭据和安全入口"
+fi
+
 # ============================================================
 # Configure systemd supervision.
 # ============================================================
@@ -3800,51 +3829,6 @@ else
         rm -f "$WP_ZIP"
         log_warn "WordPress 下载失败，将在首次建站时使用联网下载"
     fi
-fi
-
-# ============================================================
-# Generate panel credentials.
-# ============================================================
-log_info "检查安全凭证..."
-
-if ! $REPAIR_MODE; then
-PANEL_SUFFIX=$(head -c 20 /dev/urandom | sha256sum | head -c 8)
-
-BASIC_USER="admin"
-BASIC_PASS=$(head -c 12 /dev/urandom | base64 | head -c 16)
-WEB_USER="wpadmin"
-WEB_PASS=$(head -c 12 /dev/urandom | base64 | head -c 16)
-
-BASIC_HASH=""
-WEB_HASH=""
-generate_bcrypt_hash() {
-    local password="$1"
-    local hash=""
-
-    if [[ -x /usr/local/lsws/lsphp85/bin/php ]]; then
-        hash=$(printf '%s' "$password" | /usr/local/lsws/lsphp85/bin/php -r \
-            '$password = stream_get_contents(STDIN); echo password_hash($password, PASSWORD_BCRYPT, ["cost" => 12]);' \
-            2>/dev/null || true)
-    fi
-    if [[ -z "$hash" ]] && command -v python3 &>/dev/null; then
-        hash=$(printf '%s' "$password" | python3 -c \
-            'import bcrypt, sys; print(bcrypt.hashpw(sys.stdin.buffer.read(), bcrypt.gensalt(12)).decode())' \
-            2>/dev/null || true)
-    fi
-    printf '%s' "$hash"
-}
-BASIC_HASH=$(generate_bcrypt_hash "$BASIC_PASS")
-WEB_HASH=$(generate_bcrypt_hash "$WEB_PASS")
-if [[ -z "$BASIC_HASH" || -z "$WEB_HASH" ]]; then
-    log_warn "无法生成 bcrypt 哈希，面板首次启动时将自动重置密码"
-    # Literal invalid bcrypt fallbacks: dollar signs must not expand.
-    # shellcheck disable=SC2016
-    BASIC_HASH='$2a$12$00000000000000000000000000000000000000000000000000000'
-    # shellcheck disable=SC2016
-    WEB_HASH='$2a$12$00000000000000000000000000000000000000000000000000000'
-fi
-else
-    log_info "repair模式保留现有登录凭据和安全入口"
 fi
 
 # ============================================================

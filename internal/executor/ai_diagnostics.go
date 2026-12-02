@@ -563,7 +563,7 @@ func CallAIChat(ctx context.Context, settings *models.AISettings, systemPrompt, 
 		reqBody.Thinking = &aiThinking{Type: "disabled"}
 	}
 	timeout := AIRequestTimeout(settings, len(systemPrompt)+len(userPrompt))
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{Timeout: timeout, CheckRedirect: checkAIChatRedirect}
 	start := time.Now()
 	var lastErr error
 	for attempt := 0; attempt <= aiProviderMaxRetries; attempt++ {
@@ -582,7 +582,7 @@ func CallAIChat(ctx context.Context, settings *models.AISettings, systemPrompt, 
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
 				return "", elapsed, &AIProviderError{Type: "timeout", Message: "AI 服务请求超时"}
 			}
-			return "", elapsed, &AIProviderError{Type: "network_error", Message: "无法连接 AI 服务: " + err.Error()}
+			return "", elapsed, &AIProviderError{Type: "network_error", Message: "无法连接 AI 服务"}
 		}
 
 		respData, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
@@ -615,6 +615,22 @@ func CallAIChat(ctx context.Context, settings *models.AISettings, systemPrompt, 
 		return content, elapsed, nil
 	}
 	return "", time.Since(start).Milliseconds(), lastErr
+}
+
+// A provider may normalize the endpoint's trailing slash. Keep the key and
+// prompt on the configured endpoint, including the tenant path and query.
+func checkAIChatRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 || len(via) >= 5 {
+		return http.ErrUseLastResponse
+	}
+	source, dest := via[0].URL, req.URL
+	if !strings.EqualFold(source.Scheme, dest.Scheme) || !strings.EqualFold(source.Host, dest.Host) ||
+		dest.User != nil || strings.TrimRight(source.EscapedPath(), "/") != strings.TrimRight(dest.EscapedPath(), "/") ||
+		source.RawQuery != dest.RawQuery {
+		return http.ErrUseLastResponse
+	}
+	req.Header.Del("Referer")
+	return nil
 }
 
 // AIRequestTimeout chooses a bounded total request timeout from the actual
@@ -2751,6 +2767,9 @@ func aiChatEndpoint(baseURL string) (string, error) {
 }
 
 func aiHTTPError(status int, data []byte) error {
+	if status >= 300 && status < 400 {
+		return &AIProviderError{Type: "bad_config", StatusCode: status, Message: "AI 服务返回重定向，请填写最终的 API 地址"}
+	}
 	msg := strings.TrimSpace(string(data))
 	var parsed aiChatResponse
 	if json.Unmarshal(data, &parsed) == nil && parsed.Error != nil && parsed.Error.Message != "" {

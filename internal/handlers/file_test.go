@@ -47,7 +47,12 @@ func TestCalculateDirectorySizeSkipsSymlinks(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	size, err := calculateDirectorySize(context.Background(), root)
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	size, err := calculateDirectorySize(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +62,47 @@ func TestCalculateDirectorySizeSkipsSymlinks(t *testing.T) {
 }
 
 func TestCalculateDirectorySizeHonorsCancellation(t *testing.T) {
+	dir, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := calculateDirectorySize(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+	if _, err := calculateDirectorySize(ctx, dir); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context canceled", err)
+	}
+}
+
+func TestFileDirectoryReadsKeepOpenedDirectoryAfterRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows locks open directories against rename")
+	}
+	base := t.TempDir()
+	target := filepath.Join(base, "reports")
+	mustWriteSearchFile(t, filepath.Join(target, "original.txt"))
+	root, err := openManagedFileDirectory(base, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Rename(target, filepath.Join(base, "archived-reports")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := readSearchDirectory(context.Background(), root, ".", 10)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "original.txt" {
+		t.Fatalf("search after rename: %v, %v", entries, err)
+	}
+	info, err := entries[0].Info()
+	if err != nil || info.Size() != 4 {
+		t.Fatalf("entry after rename: %v, %v", info, err)
+	}
+	size, err := calculateDirectorySize(context.Background(), root)
+	if err != nil || size != 4 {
+		t.Fatalf("directory size after rename: %d, %v", size, err)
 	}
 }
 

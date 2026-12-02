@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -201,9 +199,7 @@ func isTelemetryEnabled() bool {
 
 func newTelemetryHTTPClient() *http.Client {
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialPublicTelemetryAddress(ctx, network, address)
-		},
+		DialContext: dialPublicOutboundAddress,
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
@@ -212,97 +208,6 @@ func newTelemetryHTTPClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
-}
-
-func dialPublicTelemetryAddress(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid telemetry address: %w", err)
-	}
-	addresses, err := resolvePublicTelemetryAddresses(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-
-	var dialer net.Dialer
-	var lastErr error
-	for _, addr := range addresses {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("connect to telemetry host: %w", lastErr)
-}
-
-func resolvePublicTelemetryAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
-	host = strings.TrimSpace(strings.Trim(host, "[]"))
-	if host == "" {
-		return nil, fmt.Errorf("invalid telemetry host")
-	}
-
-	var addresses []netip.Addr
-	if literal, err := netip.ParseAddr(host); err == nil {
-		addresses = append(addresses, literal.Unmap())
-	} else {
-		resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve telemetry host: %w", err)
-		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("resolve telemetry host: no addresses")
-		}
-		for _, addr := range resolved {
-			addresses = append(addresses, addr.Unmap())
-		}
-	}
-
-	// Validate the complete DNS answer before attempting any connection. This
-	// prevents a mixed public/private answer from being accepted based on order.
-	for _, addr := range addresses {
-		if !isPublicTelemetryIP(addr) {
-			return nil, fmt.Errorf("telemetry host resolved to a non-public address")
-		}
-	}
-	return addresses, nil
-}
-
-func isPublicTelemetryIP(addr netip.Addr) bool {
-	if addr.Zone() != "" {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	for _, prefix := range []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("64:ff9b::/96"),
-		netip.MustParsePrefix("64:ff9b:1::/48"),
-		netip.MustParsePrefix("100::/64"),
-		netip.MustParsePrefix("2001::/23"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("2002::/16"),
-		netip.MustParsePrefix("3fff::/20"),
-		netip.MustParsePrefix("5f00::/16"),
-		netip.MustParsePrefix("fec0::/10"),
-	} {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
 }
 
 // NormalizeTelemetryURL validates and canonicalizes an administrator-provided
@@ -314,7 +219,7 @@ func NormalizeTelemetryURL(raw string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := resolvePublicTelemetryAddresses(ctx, u.Hostname()); err != nil {
+	if err := checkPublicOutboundHost(ctx, u.Hostname()); err != nil {
 		return "", err
 	}
 	u.Scheme = "https"

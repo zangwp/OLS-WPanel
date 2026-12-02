@@ -222,11 +222,15 @@ func TestInstallerWordPressReceiptMatchesPublishedBytesAndReplacesSymlink(t *tes
 	}
 }
 
-func TestInstallerWordPressSourceReceiptIsNeverInventedForRetainedCache(t *testing.T) {
-	script := readInstallScript(t, installScriptPath)
+func installerWordPressCacheBlock(t *testing.T, script string) string {
+	t.Helper()
 	start := requiredIndex(t, script, "WP_ZIP=\"$INSTALL_DIR/packages/wordpress.zip\"")
-	end := requiredIndex(t, script[start:], "# Generate panel credentials.")
-	block := script[start : start+end]
+	end := requiredIndex(t, script[start:], "\nfi\n") + len("\nfi\n")
+	return script[start : start+end]
+}
+
+func TestInstallerWordPressSourceReceiptIsNeverInventedForRetainedCache(t *testing.T) {
+	block := installerWordPressCacheBlock(t, readInstallScript(t, installScriptPath))
 	repairEnd := requiredIndex(t, block, "\nelse\n")
 	if strings.Contains(block[:repairEnd], "write_wordpress_origin_receipt") {
 		t.Fatal("repair must never claim old/uploaded caches came from official download")
@@ -244,9 +248,7 @@ func TestInstallerWordPressSourceReceiptIsNeverInventedForRetainedCache(t *testi
 func TestInstallerWordPressCachePublicationNeverMarksFailedOrRetainedDownloads(t *testing.T) {
 	php, _ := installerWordPressPHPRuntime(t, false)
 	script := readInstallScript(t, installScriptPath)
-	start := requiredIndex(t, script, "WP_ZIP=\"$INSTALL_DIR/packages/wordpress.zip\"")
-	end := requiredIndex(t, script[start:], "# Generate panel credentials.")
-	block := script[start : start+end]
+	block := installerWordPressCacheBlock(t, script)
 	helpers := extractShellFunction(t, script, "file_size_within_limit", "download_file") + "\n" + extractShellFunction(t, script, "write_wordpress_origin_receipt", "verify_signed_release_asset")
 	helpers = strings.Replace(helpers, `local php_cli="/usr/local/lsws/lsphp85/bin/php"`, "local php_cli="+strconv.Quote(filepath.ToSlash(php)), 1)
 	for _, scenario := range []string{"official success", "repair old cache", "repair origin cache", "download failure", "validation failure", "receipt directory"} {

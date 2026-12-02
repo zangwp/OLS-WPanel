@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,12 +13,42 @@ import (
 
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/executor"
+	"github.com/zangwp/OLS-WPanel/internal/i18n"
 	"github.com/zangwp/OLS-WPanel/internal/models"
 
 	"github.com/gin-gonic/gin"
 )
 
 type AlertHandler struct{}
+
+var sendAlertTestWebhook = executor.TestWebhook
+var errSMTPPasswordRequired = errors.New("SMTP destination change requires an explicit password decision")
+
+func checkSavedSMTPPassword(tx *sql.Tx, updates map[string]string) error {
+	if _, explicit := updates["smtp_pass"]; explicit {
+		return nil
+	}
+	for _, key := range []string{"smtp_host", "smtp_port", "smtp_encryption", "smtp_user"} {
+		value, ok := updates[key]
+		if !ok {
+			continue
+		}
+		var needsPassword bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM security_settings WHERE skey='smtp_pass' AND svalue!='')
+			AND ? != COALESCE((SELECT svalue FROM security_settings WHERE skey=?),'')`, value, key).Scan(&needsPassword)
+		if err != nil {
+			return err
+		}
+		if needsPassword {
+			return errSMTPPasswordRequired
+		}
+	}
+	return nil
+}
+
+func isAlertSecret(key string) bool {
+	return key == "smtp_pass" || key == "webhook_url"
+}
 
 func (h *AlertHandler) GetSettings(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -40,7 +72,11 @@ func (h *AlertHandler) GetSettings(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("查询失败"))
 			return
 		}
-		settings[key] = val
+		if isAlertSecret(key) {
+			settings[key+"_configured"] = strconv.FormatBool(strings.TrimSpace(val) != "")
+		} else {
+			settings[key] = val
+		}
 	}
 	if err := rows.Err(); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("查询失败"))
@@ -69,6 +105,10 @@ func (h *AlertHandler) SaveSettings(c *gin.Context) {
 		updates[key] = strVal
 	}
 	if err := saveSecuritySettingsTransaction(database.GetDB(), updates); err != nil {
+		if errors.Is(err, errSMTPPasswordRequired) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "alert.smtp_changed_credentials")))
+			return
+		}
 		log.Printf("保存告警设置失败: %v", err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("告警设置保存失败"))
 		return
@@ -210,16 +250,33 @@ func (h *AlertHandler) TestSMTP(c *gin.Context) {
 
 func (h *AlertHandler) TestWebhook(c *gin.Context) {
 	var req struct {
-		Channel string `json:"channel"`
-		URL     string `json:"url"`
+		Channel string  `json:"channel"`
+		URL     *string `json:"url"`
 	}
-	c.ShouldBindJSON(&req)
-	if req.Channel == "" || req.URL == "" {
+	if err := c.ShouldBindJSON(&req); err != nil || req.Channel == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("请填写推送渠道和 Webhook URL"))
 		return
 	}
-	if err := executor.TestWebhook(req.Channel, req.URL); err != nil {
-		log.Printf("Webhook 测试发送失败: %v", err)
+	var endpoint string
+	if req.URL != nil {
+		endpoint = *req.URL
+	} else {
+		db := database.GetDB()
+		if db == nil {
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse("查询失败"))
+			return
+		}
+		err := db.QueryRowContext(c.Request.Context(), "SELECT COALESCE((SELECT svalue FROM security_settings WHERE skey='webhook_url'),'')").Scan(&endpoint)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("查询失败"))
+			return
+		}
+	}
+	if endpoint == "" {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse("请填写推送渠道和 Webhook URL"))
+		return
+	}
+	if err := sendAlertTestWebhook(req.Channel, endpoint); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("发送失败"))
 		return
 	}

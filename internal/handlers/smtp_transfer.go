@@ -39,6 +39,7 @@ type smtpTransferConfig struct {
 }
 
 func (h *AlertHandler) ExportSMTPConfig(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	cfg := executor.GetSMTPConfig()
 	if cfg == nil || strings.TrimSpace(cfg.Host) == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "alert.smtp_transfer_not_configured")))
@@ -57,6 +58,7 @@ func (h *AlertHandler) ExportSMTPConfig(c *gin.Context) {
 }
 
 func (h *AlertHandler) ImportSMTPConfig(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var req struct {
 		Code string `json:"code"`
 	}

@@ -3,7 +3,9 @@ package executor
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,43 @@ import (
 type countingWriter struct {
 	buf   bytes.Buffer
 	calls int
+}
+
+func validateRestoreBackupFile(path string) error {
+	file, err := openValidatedRestoreBackup(path, "")
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func TestDatabaseRestoreKeepsValidatedBackupAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "backup.sql")
+	sql := []byte("CREATE TABLE records (id int PRIMARY KEY);\n")
+	if err := os.WriteFile(path, sql, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openValidatedRestoreBackup(path, fmt.Sprintf("%x", sha256.Sum256(sql)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := os.Rename(path, filepath.Join(dir, "previous.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("CREATE TABLE newer (id int PRIMARY KEY);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := restoreBackupSQLReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	got, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(got, sql) {
+		t.Fatalf("restore source after rotation: %q, %v", got, err)
+	}
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {

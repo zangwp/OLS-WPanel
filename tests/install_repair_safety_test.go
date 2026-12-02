@@ -857,6 +857,36 @@ func TestInstallerNeverPlacesGeneratedSecretsInChildArguments(t *testing.T) {
 	}
 }
 
+func TestInstallerRequiresUsableBcryptBeforeChangingDatabasePassword(t *testing.T) {
+	script := readInstallScript(t, installScriptPath)
+	start := requiredIndex(t, script, "generate_bcrypt_hash() {")
+	end := requiredIndex(t, script[start:], "\n}\n") + start + len("\n}\n")
+	for _, target := range []string{"BASIC_HASH", "WEB_HASH"} {
+		line := strings.SplitN(script[end+requiredIndex(t, script[end:], target+"=$(generate_bcrypt_hash"):], "\n", 2)[0]
+		if !strings.Contains(line, "|| log_error ") || strings.Index(script, line) > requiredIndex(t, script, "ALTER USER 'root'") {
+			t.Errorf("%s must abort before changing MariaDB credentials", target)
+		}
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("requires bash for the generator fixture")
+	}
+	generator := strings.ReplaceAll(script[start:end], "/usr/local/lsws/lsphp85/bin/php", "/unused/fixture/php")
+	fixture := generator + `
+python3() { cat >/dev/null; printf '%s' "$backend_output"; return "$backend_status"; }
+backend_output=invalid
+backend_status=0
+if generate_bcrypt_hash dummy; then exit 1; fi
+backend_output='$2b$12$'$(printf '%053d' 0)
+backend_status=1
+if generate_bcrypt_hash dummy; then exit 2; fi
+backend_status=0
+[[ "$(generate_bcrypt_hash dummy)" == "$backend_output" ]]
+`
+	if output, err := repairFixtureCommand(fixture).CombinedOutput(); err != nil {
+		t.Fatalf("installer bcrypt fixture: %v\n%s", err, output)
+	}
+}
+
 func TestInstallCNDoesNotDuplicateRepairImplementation(t *testing.T) {
 	cnScript := readInstallScript(t, installCNScriptPath)
 	for _, forbidden := range []string{

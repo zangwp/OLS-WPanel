@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,6 +61,37 @@ func siteFileBackupPath(site *models.Website, filename string) (string, bool) {
 	backupDir := filepath.Join(fileBackupStorageRoot, site.Domain, "files")
 	filePath := filepath.Clean(filepath.Join(backupDir, filename))
 	return filePath, backupPathWithin(backupDir, filePath)
+}
+
+// Keep one descriptor from validation through streaming, including Range requests.
+func serveBackupFile(c *gin.Context, path, downloadName string) {
+	c.Header("Cache-Control", "private, no-store")
+	root, err := openManagedFileRoot(filepath.Dir(path))
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("备份文件不存在"))
+		return
+	}
+	defer root.Close()
+	name := filepath.Base(path)
+	listed, err := root.Lstat(name)
+	if err != nil || !listed.Mode().IsRegular() {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("备份文件不存在"))
+		return
+	}
+	file, err := openCheckedRegularFile(root, name, listed)
+	if errors.Is(err, errFileMutationChanged) {
+		c.JSON(http.StatusConflict, models.ErrorResponse("备份文件已变化，请刷新后重试"))
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("备份文件不存在"))
+		return
+	}
+	defer file.Close()
+	c.Header("Content-Type", "application/octet-stream")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": downloadName}))
+	http.ServeContent(c.Writer, c.Request, downloadName, listed.ModTime(), file)
 }
 
 func (h *BackupHandler) List(c *gin.Context) {
@@ -174,11 +206,7 @@ func (h *BackupHandler) Download(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("备份路径越权"))
 		return
 	}
-	if _, err := os.Stat(filePath); err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("备份文件不存在"))
-		return
-	}
-	c.FileAttachment(filePath, filename)
+	serveBackupFile(c, filePath, filename)
 }
 
 func (h *BackupHandler) Restore(c *gin.Context) {
@@ -303,11 +331,7 @@ func (h *BackupHandler) DownloadFileBackup(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("备份路径越权"))
 		return
 	}
-	if _, err := os.Stat(filePath); err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("备份文件不存在"))
-		return
-	}
-	c.FileAttachment(filePath, filename)
+	serveBackupFile(c, filePath, filename)
 }
 
 func (h *BackupHandler) DeleteFileBackup(c *gin.Context) {

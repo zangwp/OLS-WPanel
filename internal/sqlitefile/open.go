@@ -2,6 +2,7 @@ package sqlitefile
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"net/url"
 	"path/filepath"
 
@@ -23,3 +24,13 @@ func Open(path, rawQuery string) (*sql.DB, error) {
 }
 
 const ReadOnlyQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"
+
+// CommitOnConn discards the dedicated SQLite connection if COMMIT fails. SQLite
+// may leave the transaction active even though database/sql marks the Tx done.
+func CommitOnConn(conn *sql.Conn, tx *sql.Tx) error {
+	if err := tx.Commit(); err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	return nil
+}

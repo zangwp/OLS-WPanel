@@ -74,8 +74,8 @@ func (h *AuthHandler) passwordForSensitive(c *gin.Context, password string) (int
 		return 0, "", false
 	}
 	if err := h.MFA.CheckSensitivePassword(c.Request.Context(), id, hash, password); err != nil {
-		if h.Tracker != nil {
-			h.Tracker.RecordAttempt(c.ClientIP(), "web_login")
+		if errors.Is(err, accountsecurity.ErrInvalidPassword) && !h.countAuthenticationFailure(c) {
+			return 0, "", false
 		}
 		h.mfaError(c, err)
 		return 0, "", false
@@ -98,8 +98,8 @@ func (h *AuthHandler) VerifySensitiveCredential(c *gin.Context, password, code s
 	}
 	if enabled {
 		if _, err = h.MFA.Verify(c.Request.Context(), id, code, h.mfaAudit(c, username)); err != nil {
-			if h.Tracker != nil {
-				h.Tracker.RecordAttempt(c.ClientIP(), "web_login")
+			if errors.Is(err, accountsecurity.ErrInvalidCode) && !h.countAuthenticationFailure(c) {
+				return false
 			}
 			h.mfaError(c, err)
 			return false
@@ -223,8 +223,8 @@ func (h *AuthHandler) MFARecoveryCodes(c *gin.Context) {
 }
 
 func (h *AuthHandler) mfaMutationError(c *gin.Context, err error) {
-	if errors.Is(err, accountsecurity.ErrInvalidCode) && h.Tracker != nil {
-		h.Tracker.RecordAttempt(c.ClientIP(), "web_login")
+	if errors.Is(err, accountsecurity.ErrInvalidCode) && !h.countAuthenticationFailure(c) {
+		return
 	}
 	h.mfaError(c, err)
 }

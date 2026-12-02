@@ -10,7 +10,7 @@
     <div x-show="loadError" x-cloak role="alert" class="text-sm text-red-400 mb-4"><p x-text="loadError"></p><button @click="fetchAll()" :disabled="loading" class="btn-secondary text-xs mt-2">{{t .Lang "followup.retry_load"}}</button></div>
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <div class="card py-4"><p class="text-xs text-gray-500">{{t .Lang "alert.email_channel"}}</p><p class="text-sm mt-2" :class="smtpConfigured() ? 'text-green-400' : 'text-yellow-400'" x-text="!loaded ? t('followup.status_unknown') : smtpConfigured() ? t('alert.configured') : t('alert.not_configured')"></p></div>
-        <div class="card py-4"><p class="text-xs text-gray-500">Webhook</p><p class="text-sm mt-2" :class="settings.webhook_url ? 'text-green-400' : 'text-yellow-400'" x-text="!loaded ? t('followup.status_unknown') : settings.webhook_url ? t('alert.configured') : t('alert.not_configured')"></p></div>
+        <div class="card py-4"><p class="text-xs text-gray-500">Webhook</p><p class="text-sm mt-2" :class="settings.webhook_url_configured === 'true' ? 'text-green-400' : 'text-yellow-400'" x-text="!loaded ? t('followup.status_unknown') : settings.webhook_url_configured === 'true' ? t('alert.configured') : t('alert.not_configured')"></p></div>
         <div class="card py-4"><p class="text-xs text-gray-500">{{t .Lang "alert.enabled_rules"}}</p><p class="text-xl text-white mt-1" x-text="loaded ? enabledRuleCount() : '—'"></p></div>
         <div class="card py-4"><p class="text-xs text-gray-500">{{t .Lang "alert.recent_events"}}</p><p class="text-xl text-white mt-1" x-text="logsLoaded ? logs.length : '—'"></p></div>
     </div>
@@ -47,7 +47,8 @@
                 </div>
                 <div class="mb-3">
                     <label for="alert-smtp_pass" class="text-sm text-gray-300 mb-1 block">{{t .Lang "alert.password_or_token"}}</label>
-                    <input id="alert-smtp_pass" type="password" x-model="cfg.smtp_pass" class="input-field text-sm">
+                    <input id="alert-smtp_pass" type="password" autocomplete="new-password" x-model="cfg.smtp_pass" :disabled="clearPass" class="input-field text-sm">
+                    <label x-show="passConfigured" class="text-xs text-gray-400"><input type="checkbox" x-model="clearPass"> {{t .Lang "alert.clear_saved_password"}}</label>
                 </div>
                 <div class="mb-3">
                     <label for="alert-admin_email" class="text-sm text-gray-300 mb-1 block">{{t .Lang "alert.admin_email"}}</label>
@@ -98,7 +99,8 @@
                 </div>
                 <div class="mb-3">
                     <label for="alert-webhook_url" class="text-sm text-gray-300 mb-1 block">Webhook URL</label>
-                    <input id="alert-webhook_url" type="text" x-model="cfg.webhook_url" class="input-field text-sm" placeholder="https://...">
+                    <input id="alert-webhook_url" type="password" autocomplete="new-password" x-model="cfg.webhook_url" :disabled="clearURL" class="input-field text-sm" placeholder="https://...">
+                    <label x-show="urlConfigured" class="text-xs text-gray-400"><input type="checkbox" x-model="clearURL"> {{t .Lang "alert.clear_saved_webhook"}}</label>
                     <p class="text-xs text-gray-500 mt-1">{{t .Lang "alert.webhook_url_help"}}</p>
                 </div>
                 <div class="flex space-x-3">
@@ -248,9 +250,10 @@ function alertSaved(response) {
 function smtpConfig() {
     return {
         cfg: { smtp_host: '', smtp_port: '587', smtp_encryption: 'starttls', smtp_user: '', smtp_pass: '', admin_email: '' },
-        loaded: false, loading: false, loadError: '', operationError: '', savedConfig: '',
+        passConfigured: false, clearPass: false,
+        loaded: false, loading: false, loadError: '', operationError: '', savedConfig: {},
         busy() { return this.loading || this.saving || this.testing || this.transferring; },
-        dirty() { return this.loaded && JSON.stringify(this.cfg) !== this.savedConfig; },
+        dirty() { return this.loaded && (this.clearPass || Object.keys(this.cfg).some(key => this.cfg[key] !== this.savedConfig[key])); },
         saving: false,
         testing: false,
         transferring: false,
@@ -260,9 +263,13 @@ function smtpConfig() {
             if (this.busy()) return;
             this.loading = true; this.loaded = false; this.loadError = '';
             try {
-                const d = alertData(await alertSettings(), Object.keys(this.cfg));
-                this.cfg = Object.fromEntries(Object.keys(this.cfg).map(key => [key, d[key]]));
-                this.savedConfig = JSON.stringify(this.cfg);
+                const keys = Object.keys(this.cfg).filter(key => key !== 'smtp_pass');
+                const d = alertData(await alertSettings(), [...keys, 'smtp_pass_configured']);
+                if (!['true', 'false'].includes(d.smtp_pass_configured)) throw new Error(t('followup.invalid_config'));
+                this.passConfigured = d.smtp_pass_configured === 'true';
+                this.clearPass = false;
+                this.cfg = { ...Object.fromEntries(keys.map(key => [key, d[key]])), smtp_pass: '' };
+                this.savedConfig = { ...this.cfg };
                 this.loaded = true;
             } catch(e) { this.loadError = e.message || t('followup.load_failed'); }
             finally { this.loading = false; }
@@ -270,20 +277,26 @@ function smtpConfig() {
         async save() {
             if (!this.loaded || this.busy()) return;
             this.saving = true; this.operationError = '';
-            const submitted = JSON.stringify(this.cfg);
+            const submitted = { ...this.cfg };
+            const clearPass = this.clearPass;
             try {
                 const body = {
                     smtp_host: this.cfg.smtp_host || '',
                     smtp_port: this.cfg.smtp_port || '587',
                     smtp_encryption: this.cfg.smtp_encryption || 'starttls',
                     smtp_user: this.cfg.smtp_user || '',
-                    smtp_pass: this.cfg.smtp_pass || '',
                     admin_email: this.cfg.admin_email || ''
                 };
+                if (clearPass || submitted.smtp_pass) body.smtp_pass = clearPass ? '' : submitted.smtp_pass;
                 alertSaved(await api('/alert/settings', { method: 'PUT', body }));
-                if (JSON.stringify(this.cfg) === submitted) this.cfg = { ...body };
-                this.savedConfig = JSON.stringify(body);
-                window.dispatchEvent(new CustomEvent('alert-channel-saved', { detail: body }));
+                if ('smtp_pass' in body) this.passConfigured = !!body.smtp_pass.trim();
+                if (this.cfg.smtp_pass === submitted.smtp_pass) this.cfg.smtp_pass = '';
+                if (this.cfg.smtp_port === submitted.smtp_port) this.cfg.smtp_port = body.smtp_port;
+                if (this.cfg.smtp_encryption === submitted.smtp_encryption) this.cfg.smtp_encryption = body.smtp_encryption;
+                if (this.clearPass === clearPass) this.clearPass = false;
+                const { smtp_pass, ...settings } = body;
+                this.savedConfig = { ...settings, smtp_pass: '' };
+                window.dispatchEvent(new CustomEvent('alert-channel-saved', { detail: { ...settings, smtp_pass_configured: String(this.passConfigured) } }));
                 showToast(t('alert.smtp_config_saved'), 'success');
             } catch(e) { this.operationError = e.message || t('common.operation_failed'); showToast(this.operationError, 'error'); }
             this.saving = false;
@@ -346,7 +359,7 @@ function smtpConfig() {
             try {
                 const r = await api('/alert/smtp-config/import', { method: 'POST', body: { code } });
                 const d = alertData(r, Object.keys(this.cfg));
-                const hasExisting = ['smtp_host', 'smtp_user', 'smtp_pass', 'admin_email'].some(k => String(this.cfg[k] || '').trim() !== '');
+                const hasExisting = this.passConfigured || ['smtp_host', 'smtp_user', 'smtp_pass', 'admin_email'].some(k => String(this.cfg[k] || '').trim() !== '');
                 if (hasExisting && !await confirmModal(t('alert.smtp_overwrite_confirm'))) {
                     showToast(t('alert.smtp_import_cancelled'), 'info');
                     this.importOpen = false;
@@ -361,6 +374,7 @@ function smtpConfig() {
                     smtp_pass: d.smtp_pass || '',
                     admin_email: d.admin_email || ''
                 };
+                this.clearPass = this.passConfigured && !this.cfg.smtp_pass;
                 this.importOpen = false;
                 this.importCode = '';
                 showToast(t('alert.smtp_import_success'), 'success');
@@ -373,6 +387,7 @@ function smtpConfig() {
 function webhookConfig() {
     return {
         cfg: { webhook_channel: 'wecom', webhook_url: '' },
+        urlConfigured: false, clearURL: false,
         loaded: false, loading: false, loadError: '', operationError: '', saving: false, testing: false,
         busy() { return this.loading || this.saving || this.testing; },
         async fetch() {
@@ -381,8 +396,10 @@ function webhookConfig() {
             try {
                 // Webhook keys are absent on installations that have never configured a channel.
                 const d = alertData(await alertSettings(), ['smtp_host', 'alert_cpu']);
-                if (['webhook_channel', 'webhook_url'].some(key => d[key] != null && typeof d[key] !== 'string')) throw new Error(t('followup.invalid_config'));
-                this.cfg = { webhook_channel: d.webhook_channel || 'wecom', webhook_url: d.webhook_url || '' };
+                if ((d.webhook_channel != null && typeof d.webhook_channel !== 'string') || (d.webhook_url_configured != null && !['true', 'false'].includes(d.webhook_url_configured))) throw new Error(t('followup.invalid_config'));
+                this.cfg = { webhook_channel: d.webhook_channel || 'wecom', webhook_url: '' };
+                this.urlConfigured = d.webhook_url_configured === 'true';
+                this.clearURL = false;
                 this.loaded = true;
             } catch(e) { this.loadError = e.message || t('followup.load_failed'); }
             finally { this.loading = false; }
@@ -391,19 +408,26 @@ function webhookConfig() {
             if (!this.loaded || this.busy()) return;
             this.saving = true; this.operationError = '';
             try {
-                const body = { ...this.cfg };
+                const body = { webhook_channel: this.cfg.webhook_channel };
+                const url = this.cfg.webhook_url, clearURL = this.clearURL;
+                if (clearURL || url) body.webhook_url = clearURL ? '' : url;
                 alertSaved(await api('/alert/settings', { method: 'PUT', body }));
-                window.dispatchEvent(new CustomEvent('alert-channel-saved', { detail: body }));
+                if ('webhook_url' in body) this.urlConfigured = !!body.webhook_url.trim();
+                if (this.cfg.webhook_url === url) this.cfg.webhook_url = '';
+                if (this.clearURL === clearURL) this.clearURL = false;
+                window.dispatchEvent(new CustomEvent('alert-channel-saved', { detail: { webhook_channel: body.webhook_channel, webhook_url_configured: String(this.urlConfigured) } }));
                 showToast(t('alert.webhook_config_saved'), 'success');
             } catch(e) { this.operationError = e.message || t('common.operation_failed'); showToast(this.operationError, 'error'); }
             finally { this.saving = false; }
         },
         async test() {
             if (!this.loaded || this.busy()) return;
-            if (!this.cfg.webhook_url) { showToast(t('alert.webhook_url_required'), 'error'); return; }
+            if (this.clearURL || (!this.cfg.webhook_url && !this.urlConfigured)) { showToast(t('alert.webhook_url_required'), 'error'); return; }
             this.testing = true; this.operationError = '';
             try {
-                const r = alertSaved(await api('/alert/test-webhook', { method: 'POST', body: { channel: this.cfg.webhook_channel, url: this.cfg.webhook_url } }));
+                const body = { channel: this.cfg.webhook_channel };
+                if (this.cfg.webhook_url) body.url = this.cfg.webhook_url;
+                const r = alertSaved(await api('/alert/test-webhook', { method: 'POST', body }));
                 showToast(r.data?.message || t('common.operation_success'), 'success');
             } catch(e) { this.operationError = e.message || t('alert.send_failed'); showToast(this.operationError, 'error'); }
             finally { this.testing = false; }
@@ -452,7 +476,7 @@ function alertManager() {
             return Object.values(this.rules).filter(Boolean).length;
         },
         smtpConfigured() {
-            return this.loaded && ['smtp_host', 'smtp_user', 'smtp_pass', 'admin_email'].every(key => typeof this.settings[key] === 'string' && this.settings[key].trim() !== '');
+            return this.loaded && this.settings.smtp_pass_configured === 'true' && ['smtp_host', 'smtp_user', 'admin_email'].every(key => typeof this.settings[key] === 'string' && this.settings[key].trim() !== '');
         },
         filteredLogs() {
             const q = this.logFilter.toLowerCase();

@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"math/big"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,8 +25,6 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/middleware"
 	"github.com/zangwp/OLS-WPanel/internal/router"
 	"github.com/zangwp/OLS-WPanel/web"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Release builds set Version and BuildTime through linker flags.
@@ -232,7 +228,9 @@ func main() {
 	}
 
 	if *resetAdmin {
-		resetAllAdmin(cfg, *configPath)
+		if err := resetAllAdmin(*configPath); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
@@ -663,88 +661,6 @@ func seedAdminUser(cfg *config.Config) error {
 	}
 	log.Println("管理员用户已从 config.json 初始化")
 	return nil
-}
-
-func resetAllAdmin(cfg *config.Config, configPath string) {
-	username := "wpadmin"
-	webPass := randomString(16)
-	basicPass := randomString(16)
-
-	webHash, err := bcrypt.GenerateFromPassword([]byte(webPass), 12)
-	if err != nil {
-		fmt.Printf("错误: 密码加密失败: %v\n", err)
-		os.Exit(1)
-	}
-	basicHash, err := bcrypt.GenerateFromPassword([]byte(basicPass), 12)
-	if err != nil {
-		fmt.Printf("错误: 密码加密失败: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Update SQLite (Web login)
-	db := database.GetDB()
-	var count int
-	db.QueryRow("SELECT COUNT(*) FROM admin_users").Scan(&count)
-	if count == 0 {
-		_, err = db.Exec("INSERT INTO admin_users (username, password_hash) VALUES (?, ?)", username, string(webHash))
-	} else {
-		_, err = db.Exec("UPDATE admin_users SET username = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1",
-			username, string(webHash))
-	}
-	if err != nil {
-		fmt.Printf("错误: 更新数据库失败: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Update config.json (BasicAuth)
-	data, err := os.ReadFile(configPath)
-	if err == nil {
-		var cfgMap map[string]map[string]interface{}
-		if json.Unmarshal(data, &cfgMap) == nil {
-			if ba, ok := cfgMap["basic_auth"]; ok {
-				ba["username"] = username
-				ba["password_hash"] = string(basicHash)
-			}
-			if admin, ok := cfgMap["admin"]; ok {
-				admin["username"] = username
-				admin["password_hash"] = string(webHash)
-			}
-			if newData, err := json.MarshalIndent(cfgMap, "", "  "); err == nil {
-				if err := os.WriteFile(configPath, newData, 0600); err != nil {
-					fmt.Printf("错误: 写入配置文件失败: %v\n", err)
-					fmt.Println("BasicAuth 密码未更新，请检查配置文件权限")
-					os.Exit(1)
-				}
-			}
-		}
-	}
-
-	fmt.Println("")
-	fmt.Println("═══ 管理员账号已重置 ═══")
-	fmt.Println("")
-	fmt.Println("已将 BasicAuth 和面板 Web 登录的用户名统一修改为 wpadmin")
-	fmt.Println("")
-	fmt.Println("BasicAuth 认证（浏览器弹窗，随机入口第一层）：")
-	fmt.Printf("  密码: %s\n", basicPass)
-	fmt.Println("")
-	fmt.Println("面板 Web 登录（页面表单，BasicAuth 通过后）：")
-	fmt.Printf("  密码: %s\n", webPass)
-	fmt.Println("")
-	fmt.Println("⚠  登录后请在「面板设置」中修改密码")
-	fmt.Println("═══ ═══════════════════ ═══")
-	fmt.Println("")
-	fmt.Println("正在重启面板...")
-	exec.Command("systemctl", "restart", "ols-wpanel").Run()
-}
-
-func randomString(n int) string {
-	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	result := make([]byte, n)
-	for i := range result {
-		idx, _ := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
-		result[i] = chars[idx.Int64()]
-	}
-	return string(result)
 }
 
 func getSysTimezone() string {

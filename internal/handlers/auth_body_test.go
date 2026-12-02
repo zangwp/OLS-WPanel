@@ -25,9 +25,10 @@ func (b *delayedAccountBody) Read([]byte) (int, error) {
 }
 
 func TestIncompleteAccountBodyDoesNotHoldAuthenticationLock(t *testing.T) {
-	for _, path := range []string{"/login", "/mfa/setup", "/mfa/confirm", "/mfa/disable", "/mfa/recovery-codes"} {
+	for _, path := range []string{"/login", "/mfa/setup", "/mfa/confirm", "/mfa/disable", "/mfa/recovery-codes", "/security-notifications"} {
 		t.Run(path, func(t *testing.T) {
 			h, router := setupMFAHandler(t)
+			router.POST("/security-notifications", middleware.SessionRequired(), middleware.CSRF(), h.SetSecurityNotifications)
 			// Notification transport is unrelated to admission/credential locking.
 			// Keep this test's audit records without racing asynchronous delivery.
 			if _, err := h.DB.Exec(`INSERT INTO account_security_preferences(username,notifications_enabled) VALUES('admin',0)`); err != nil {
@@ -86,6 +87,40 @@ func TestIncompleteAccountBodyDoesNotHoldAuthenticationLock(t *testing.T) {
 type accountDeadlineRecorder struct {
 	*httptest.ResponseRecorder
 	deadlines []time.Time
+}
+
+func TestAccountLookupFailureIsNotCountedAsInvalidCredentials(t *testing.T) {
+	h, router := setupMFAHandler(t)
+	if _, err := h.DB.Exec("ALTER TABLE admin_users RENAME TO unavailable_users"); err != nil {
+		t.Fatal(err)
+	}
+	w := mfaHandlerCall(t, router, "/login", "", map[string]string{"username": "admin", "password": "correct-password"})
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable account store returned %d", w.Code)
+	}
+	var failures int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM account_security_events WHERE event='login_failure'").Scan(&failures); err != nil || failures != 0 {
+		t.Fatalf("credential failures=%d err=%v", failures, err)
+	}
+}
+
+func TestLoginRequiresAvailableAttemptStorageAndRecovers(t *testing.T) {
+	h, router := setupMFAHandler(t)
+	h.Tracker = middleware.NewLoginAttemptTracker(h.DB, 5, 10, 1)
+	for _, password := range []string{"wrong-password", "correct-password"} {
+		w := mfaHandlerCall(t, router, "/login", "", map[string]string{"username": "admin", "password": password})
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unavailable attempt store returned %d", w.Code)
+		}
+		requireNoLoginSession(t, w)
+	}
+	if _, err := h.DB.Exec("CREATE TABLE login_attempts(id INTEGER PRIMARY KEY,ip_address TEXT,attempt_type TEXT,created_at DATETIME DEFAULT CURRENT_TIMESTAMP)"); err != nil {
+		t.Fatal(err)
+	}
+	w := mfaHandlerCall(t, router, "/login", "", map[string]string{"username": "admin", "password": "correct-password"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("restored attempt store returned %d", w.Code)
+	}
 }
 
 func (w *accountDeadlineRecorder) SetReadDeadline(value time.Time) error {

@@ -180,8 +180,12 @@ func TestWPPluginUpdateDialContextRejectsBlockedIPs(t *testing.T) {
 		"169.254.169.254:443", // link-local / cloud metadata
 		"0.0.0.0:443",         // unspecified
 	}
+	transport := wpPluginUpdateDownloadClient().Transport.(*http.Transport)
+	if transport.Proxy != nil {
+		t.Fatal("package destination checks require direct connections")
+	}
 	for _, addr := range blocked {
-		conn, err := wpPluginUpdateDialContext(context.Background(), "tcp", addr)
+		conn, err := transport.DialContext(context.Background(), "tcp", addr)
 		if err == nil {
 			if conn != nil {
 				_ = conn.Close()

@@ -11,7 +11,7 @@ import (
 )
 
 type BasicAuthChecker struct {
-	RecordAttempt func(ip string, attemptType string)
+	RecordAttempt func(ip string, attemptType string) error
 	IsBanned      func(ip string) (bool, error)
 }
 
@@ -56,7 +56,11 @@ func BasicAuth(checker *BasicAuthChecker) gin.HandlerFunc {
 		if user != credentials.Username ||
 			bcrypt.CompareHashAndPassword([]byte(credentials.PasswordHash), []byte(pass)) != nil {
 			if checker.RecordAttempt != nil {
-				checker.RecordAttempt(ip, "basic_auth")
+				if err := checker.RecordAttempt(ip, "basic_auth"); err != nil {
+					log.Printf("记录面板访问失败次数出错: %v", err)
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "面板暂时无法确认访问权限，请稍后重试"})
+					return
+				}
 			}
 			c.Header("WWW-Authenticate", `Basic realm="`+config.ProductName+` Authentication"`)
 			c.AbortWithStatus(http.StatusUnauthorized)

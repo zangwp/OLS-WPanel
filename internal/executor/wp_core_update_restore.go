@@ -28,9 +28,6 @@ func defaultWPCoreDatabaseRestorer(ctx context.Context, dbName, backupPath strin
 	if !isValidMySQLIdentifier(dbName) {
 		return errors.New("invalid update database")
 	}
-	if err := validateRestoreBackupFile(backupPath); err != nil {
-		return errors.New("invalid update database backup")
-	}
 	password := config.MariaDBRootPassword()
 	if password == "" {
 		return errors.New("database credentials unavailable")
@@ -46,15 +43,15 @@ func restoreWPCoreDatabase(ctx context.Context, mysqlPath, dbName, password, bac
 	if !filepath.IsAbs(mysqlPath) || !isValidMySQLIdentifier(dbName) || password == "" {
 		return errors.New("invalid update database restore")
 	}
-	if err := validateRestoreBackupFile(backupPath); err != nil {
+	if !strings.EqualFold(filepath.Ext(backupPath), ".gz") {
 		return errors.New("invalid update database backup")
 	}
-	backup, err := os.Open(backupPath)
+	backup, err := openValidatedRestoreBackup(backupPath, "")
 	if err != nil {
-		return errors.New("update database backup open failed")
+		return errors.New("invalid update database backup")
 	}
 	defer backup.Close()
-	gz, err := gzip.NewReader(backup)
+	gz, err := restoreBackupSQLReader(backup)
 	if err != nil {
 		return errors.New("update database backup gzip invalid")
 	}

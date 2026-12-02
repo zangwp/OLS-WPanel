@@ -394,11 +394,11 @@ func defaultWPPluginPackageDownloader(client *http.Client, artifactRoot string) 
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return "", "", err
+			return "", "", outboundRequestError(err)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", "", err
+			return "", "", outboundRequestError(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || resp.Request == nil ||

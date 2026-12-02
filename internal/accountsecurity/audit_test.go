@@ -200,7 +200,7 @@ func TestAuditRenameKeepsHistoryAndPreferencesTransactional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RenameUserTx(ctx, tx, "before", "after"); err != nil {
+	if err := RenameUserTx(ctx, tx, "before", "after"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -279,7 +279,7 @@ func TestAuditQueuedNotificationFollowsRenamedAccountPreference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RenameUserTx(ctx, tx, "before", "after"); err != nil {
+	if err := RenameUserTx(ctx, tx, "before", "after"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,6 +10,96 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 )
+
+func TestSettingsReadsOmitAlertSecretsAndRetainTheirConfiguredState(t *testing.T) {
+	setupBackupOverviewTestDB(t)
+	for _, tc := range []struct{ update, expected string }{
+		{`{"smtp_pass":"private-fixture-value","webhook_url":"https://example.com/private-fixture-value"}`, "true"},
+		{`{"admin_email":"admin@example.net"}`, "true"},
+		{`{"smtp_pass":"","webhook_url":""}`, "false"},
+	} {
+		if result := saveAlertSettings(t, tc.update); result.Code != http.StatusOK {
+			t.Fatalf("save returned %d", result.Code)
+		}
+		alert := readSettingsForTest(t, new(AlertHandler).GetSettings)
+		security := readSettingsForTest(t, new(SecurityHandler).GetSettings)
+		for _, result := range []*httptest.ResponseRecorder{alert, security} {
+			if result.Code != http.StatusOK || bytes.Contains(result.Body.Bytes(), []byte("private-fixture-value")) {
+				t.Fatalf("settings read did not protect saved credentials (status %d)", result.Code)
+			}
+		}
+		var response struct{ Data map[string]string }
+		if err := json.Unmarshal(alert.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"smtp_pass", "webhook_url"} {
+			if _, present := response.Data[key]; present || response.Data[key+"_configured"] != tc.expected {
+				t.Fatalf("%s configured-state mismatch", key)
+			}
+		}
+	}
+}
+
+func TestSMTPDestinationChangeRequiresPasswordDecision(t *testing.T) {
+	setupBackupOverviewTestDB(t)
+	const initial = `{"smtp_host":"smtp.example.org","smtp_port":"587","smtp_encryption":"starttls","smtp_user":"sender","smtp_pass":"old-password"}`
+	if w := saveAlertSettings(t, initial); w.Code != http.StatusOK {
+		t.Fatal("could not initialize SMTP")
+	}
+	for _, body := range []string{
+		`{"smtp_host":"new.example.org"}`, `{"smtp_port":"2525"}`,
+		`{"smtp_encryption":"none"}`, `{"smtp_user":"new-sender"}`,
+	} {
+		if w := saveAlertSettings(t, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("changed SMTP target without a password decision, status=%d", w.Code)
+		}
+	}
+	for _, body := range []string{
+		`{"smtp_host":"smtp.example.org","smtp_user":"sender","admin_email":"ops@example.org"}`,
+		`{"smtp_host":"new.example.org","smtp_pass":"new-password"}`,
+		`{"smtp_host":"smtp.example.org","smtp_pass":""}`,
+	} {
+		if w := saveAlertSettings(t, body); w.Code != http.StatusOK {
+			t.Fatalf("valid SMTP update returned %d", w.Code)
+		}
+	}
+}
+
+func TestWebhookUsesSavedURLWhenOmittedAndAcceptsExplicitPreview(t *testing.T) {
+	setupBackupOverviewTestDB(t)
+	const saved = "https://example.com/saved"
+	if w := saveAlertSettings(t, `{"webhook_channel":"wecom","webhook_url":"https://example.com/saved"}`); w.Code != http.StatusOK {
+		t.Fatal("could not initialize saved webhook")
+	}
+	old := sendAlertTestWebhook
+	t.Cleanup(func() { sendAlertTestWebhook = old })
+	for _, tc := range []struct {
+		body, channel, url string
+		status             int
+	}{
+		{`{"channel":"wecom"}`, "wecom", saved, http.StatusOK},
+		{`{"channel":"custom"}`, "custom", saved, http.StatusOK},
+		{`{"channel":"custom","url":"https://example.org/draft"}`, "custom", "https://example.org/draft", http.StatusOK},
+		{`{"channel":"custom","url":""}`, "", "", http.StatusBadRequest},
+		{`{"url":"https://example.org/draft"}`, "", "", http.StatusBadRequest},
+	} {
+		calls := 0
+		sendAlertTestWebhook = func(channel, endpoint string) error {
+			calls++
+			if channel != tc.channel || endpoint != tc.url {
+				t.Fatal("unexpected webhook test destination or channel")
+			}
+			return nil
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/alert/test-webhook", bytes.NewBufferString(tc.body))
+		new(AlertHandler).TestWebhook(c)
+		if w.Code != tc.status || (calls == 1) != (tc.status == http.StatusOK) {
+			t.Fatalf("status %d, sends %d", w.Code, calls)
+		}
+	}
+}
 
 func saveAlertSettings(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()

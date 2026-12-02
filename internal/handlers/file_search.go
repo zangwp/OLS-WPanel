@@ -25,6 +25,7 @@ const (
 )
 
 var fileSearchSlots = make(chan struct{}, 2)
+var errSearchDirectoryInvalid = errors.New("invalid search directory")
 
 type fileSearchEntry struct {
 	Name       string `json:"name"`
@@ -92,12 +93,6 @@ func (h *FileHandler) Search(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse(i18n.TE(c.Request, "files.search_directory_symlink")))
 		return
 	}
-	info, err := os.Stat(fullPath)
-	if err != nil || !info.IsDir() {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "files.search_directory_invalid")))
-		return
-	}
-
 	if scope == "subtree" {
 		select {
 		case fileSearchSlots <- struct{}{}:
@@ -115,6 +110,10 @@ func (h *FileHandler) Search(c *gin.Context) {
 	defer cancel()
 	result, err := searchFileTree(ctx, basePath, fullPath, query, scope == "subtree", c.DefaultQuery("sort_by", "name"), c.DefaultQuery("sort_dir", "asc"), page, perPage)
 	if err != nil {
+		if errors.Is(err, errSearchDirectoryInvalid) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "files.search_directory_invalid")))
+			return
+		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			c.JSON(http.StatusGatewayTimeout, models.ErrorResponse(i18n.TE(c.Request, "files.search_timeout")))
 			return
@@ -150,8 +149,8 @@ func searchFileTree(ctx context.Context, basePath, searchPath, query string, rec
 // Keep at most the remaining scan budget plus one entry to signal truncation.
 // Unlike os.ReadDir this does not allocate an arbitrarily large directory before
 // the search's existing scan limit can take effect.
-func readSearchDirectory(ctx context.Context, path string, remaining int) ([]os.DirEntry, error) {
-	dir, err := os.Open(path)
+func readSearchDirectory(ctx context.Context, root *os.Root, name string, remaining int) ([]os.DirEntry, error) {
+	dir, err := openDirectoryStream(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -187,8 +186,20 @@ func readSearchDirectory(ctx context.Context, path string, remaining int) ([]os.
 
 func searchFileTreeWithLimits(ctx context.Context, basePath, searchPath, query string, recursive bool, sortBy, sortDir string, page, perPage int, limits fileSearchLimits) (fileSearchResult, error) {
 	result := fileSearchResult{Files: []fileSearchEntry{}, Page: page, PerPage: perPage, TotalPages: 1}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	root, err := openManagedFileDirectory(basePath, searchPath)
+	if err != nil {
+		return result, errSearchDirectoryInvalid
+	}
+	defer root.Close()
+	prefix, err := filepath.Rel(basePath, searchPath)
+	if err != nil {
+		return result, err
+	}
 	query = strings.ToLower(query)
-	dirs := []string{searchPath}
+	dirs := []string{"."}
 	scanned := 0
 	matches := make([]fileSearchEntry, 0)
 
@@ -198,7 +209,7 @@ func searchFileTreeWithLimits(ctx context.Context, basePath, searchPath, query s
 		}
 		dir := dirs[len(dirs)-1]
 		dirs = dirs[:len(dirs)-1]
-		entries, err := readSearchDirectory(ctx, dir, limits.MaxScanned-scanned)
+		entries, err := readSearchDirectory(ctx, root, dir, limits.MaxScanned-scanned)
 		if err != nil {
 			return result, err
 		}
@@ -230,18 +241,10 @@ func searchFileTreeWithLimits(ctx context.Context, basePath, searchPath, query s
 			if err != nil {
 				continue
 			}
-			rel, err := filepath.Rel(basePath, fullPath)
-			if err != nil {
-				return result, err
-			}
-			parentRel, err := filepath.Rel(basePath, dir)
-			if err != nil {
-				return result, err
-			}
 			matches = append(matches, fileSearchEntry{
 				Name:       entry.Name(),
-				Path:       slashRelativePath(rel),
-				ParentPath: slashRelativePath(parentRel),
+				Path:       slashRelativePath(filepath.Join(prefix, fullPath)),
+				ParentPath: slashRelativePath(filepath.Join(prefix, dir)),
 				IsDir:      entry.IsDir(),
 				Size:       info.Size(),
 				Mode:       info.Mode().String(),

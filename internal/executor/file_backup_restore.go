@@ -319,12 +319,16 @@ func openFileRestoreArchive(name string, size int64) (*os.File, error) {
 	if !before.Mode().IsRegular() || before.Size() != size || size <= 0 {
 		return nil, errors.New("备份大小或文件类型与记录不一致")
 	}
-	file, err := os.Open(name)
+	return openBackupRegularFile(name, before)
+}
+
+func openBackupRegularFile(name string, before os.FileInfo) (*os.File, error) {
+	file, err := os.OpenFile(name, os.O_RDONLY|noFollowNonblockFlags, 0)
 	if err != nil {
 		return nil, err
 	}
 	after, err := file.Stat()
-	if err != nil || !os.SameFile(before, after) || after.Size() != size {
+	if err != nil || !os.SameFile(before, after) || after.Size() != before.Size() {
 		file.Close()
 		return nil, errors.New("备份文件在打开时发生变化")
 	}

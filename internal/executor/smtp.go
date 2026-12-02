@@ -23,17 +23,7 @@ type SMTPConfig struct {
 }
 
 func GetSMTPConfig() *SMTPConfig {
-	db := database.GetDB()
-	if db == nil {
-		return nil
-	}
-	cfg := &SMTPConfig{}
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'smtp_host'`).Scan(&cfg.Host)
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'smtp_port'`).Scan(&cfg.Port)
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'smtp_encryption'`).Scan(&cfg.Encryption)
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'smtp_user'`).Scan(&cfg.User)
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'smtp_pass'`).Scan(&cfg.Pass)
-	db.QueryRow(`SELECT svalue FROM security_settings WHERE skey = 'admin_email'`).Scan(&cfg.AdminEmail)
+	cfg, _, _ := accountSecurityChannelConfig(context.Background(), database.GetDB())
 	return cfg
 }
 

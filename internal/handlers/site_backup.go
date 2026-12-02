@@ -5,7 +5,6 @@ import (
 	"log"
 	"mime"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -326,19 +325,5 @@ func (h *BackupHandler) DownloadSiteBackup(c *gin.Context) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse(err.Error()))
 		return
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("整站备份组件当前不可读取"))
-		return
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		c.JSON(http.StatusConflict, models.ErrorResponse("整站备份组件当前不可用"))
-		return
-	}
-	c.Header("Cache-Control", "private, no-store")
-	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
-	http.ServeContent(c.Writer, c.Request, name, info.ModTime(), file)
+	serveBackupFile(c, path, name)
 }

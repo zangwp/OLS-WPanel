@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const sitePermissionOpenFlags = 0
+const noFollowNonblockFlags = 0
 
 func sitePermissionHasMultipleLinks(os.FileInfo) bool {
 	return false

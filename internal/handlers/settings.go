@@ -17,12 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zangwp/OLS-WPanel/internal/accountsecurity"
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/executor"
 	"github.com/zangwp/OLS-WPanel/internal/i18n"
 	"github.com/zangwp/OLS-WPanel/internal/middleware"
 	"github.com/zangwp/OLS-WPanel/internal/models"
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -79,8 +81,7 @@ var (
 
 func (h *SettingsHandler) GetSettings(c *gin.Context) {
 	db := database.GetDB()
-	var username string
-	db.QueryRow("SELECT username FROM admin_users LIMIT 1").Scan(&username)
+	username := c.GetString("session_username")
 
 	basicAuthUser := readConfigValue(h.configPath(), "basic_auth", "username")
 
@@ -152,6 +153,7 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 	// Changing the administrator identity is security-sensitive. Validate the
 	// current credential before mutating either the username or password so a
 	// failed password check can never leave a partial username change behind.
+	var adminID int64
 	var currentUsername, currentPasswordHash string
 	requestedUsername := ""
 	usernameChanged := false
@@ -159,7 +161,7 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 	passwordChanged := false
 	newPasswordHash := ""
 	if req.Username != nil || passwordRequested {
-		if err := db.QueryRow("SELECT username, password_hash FROM admin_users LIMIT 1").Scan(&currentUsername, &currentPasswordHash); err != nil {
+		if err := db.QueryRow("SELECT id, username, password_hash FROM admin_users WHERE username = ?", c.GetString("session_username")).Scan(&adminID, &currentUsername, &currentPasswordHash); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("查询用户失败"))
 			return
 		}
@@ -231,26 +233,33 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 	}
 
 	if usernameChanged || passwordChanged {
-		tx, err := db.Begin()
+		conn, err := db.Conn(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("启动账户更新失败"))
+			return
+		}
+		defer conn.Close()
+		tx, err := conn.BeginTx(c.Request.Context(), nil)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("启动账户更新失败"))
 			return
 		}
 		defer tx.Rollback()
-		if usernameChanged {
-			if _, err := tx.Exec("UPDATE admin_users SET username = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1", requestedUsername); err != nil {
-				c.JSON(http.StatusInternalServerError, models.ErrorResponse("更新用户名失败"))
-				return
-			}
+		if !passwordChanged {
+			newPasswordHash = currentPasswordHash
 		}
-		if passwordChanged {
-			if _, err := tx.Exec("UPDATE admin_users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1", newPasswordHash); err != nil {
-				c.JSON(http.StatusInternalServerError, models.ErrorResponse("更新密码失败"))
-				return
-			}
+		result, err := tx.Exec(`UPDATE admin_users SET username=?, password_hash=?, updated_at=CURRENT_TIMESTAMP
+			WHERE id=? AND username=? AND password_hash=?`, requestedUsername, newPasswordHash, adminID, currentUsername, currentPasswordHash)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse("更新登录账户失败"))
+			return
+		}
+		if updated, err := result.RowsAffected(); err != nil || updated != 1 {
+			c.JSON(http.StatusConflict, models.ErrorResponse("登录账户信息已变更，请重新登录后重试"))
+			return
 		}
 		if usernameChanged {
-			if err := h.Auth.Audit.RenameUserTx(c.Request.Context(), tx, currentUsername, requestedUsername); err != nil {
+			if err := accountsecurity.RenameUserTx(c.Request.Context(), tx, currentUsername, requestedUsername); err != nil {
 				accountSecurityUnavailable(c)
 				return
 			}
@@ -259,10 +268,11 @@ func (h *SettingsHandler) UpdateSettings(c *gin.Context) {
 			accountSecurityUnavailable(c)
 			return
 		}
-		if err := tx.Commit(); err != nil {
+		if err := sqlitefile.CommitOnConn(conn, tx); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("提交账户更新失败"))
 			return
 		}
+		_ = conn.Close()
 		middleware.GlobalSessionStore.DeleteAll()
 		h.Auth.dispatchSecurityNotifications(c)
 	}
@@ -409,6 +419,9 @@ func saveSecuritySettingsTransaction(db *sql.DB, updates map[string]string) erro
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkSavedSMTPPassword(tx, updates); err != nil {
+		return err
+	}
 	for key, value := range updates {
 		if _, err := tx.Exec(`INSERT INTO security_settings (skey, svalue, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
 			ON CONFLICT(skey) DO UPDATE SET svalue = excluded.svalue, updated_at = excluded.updated_at`, key, value); err != nil {
@@ -996,5 +1009,5 @@ func (h *SettingsHandler) DownloadDBBackup(c *gin.Context) {
 		return
 	}
 
-	c.FileAttachment(fullPath, filename)
+	serveBackupFile(c, fullPath, filename)
 }

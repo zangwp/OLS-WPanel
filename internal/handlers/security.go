@@ -73,6 +73,9 @@ func (h *SecurityHandler) GetSettings(c *gin.Context) {
 		if s.Key == "fail2ban_bantime" {
 			s.Value = "600"
 		}
+		if isAlertSecret(s.Key) {
+			continue
+		}
 		settings = append(settings, s)
 	}
 	if err := rows.Err(); err != nil {

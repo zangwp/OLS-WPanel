@@ -254,7 +254,7 @@ func (s *AuditService) SetNotificationsEnabled(ctx context.Context, username str
 
 // RenameUserTx preserves ownership of history and preferences when the panel's
 // administrator is renamed. The username on old events follows the account.
-func (s *AuditService) RenameUserTx(ctx context.Context, tx *sql.Tx, oldUsername, newUsername string) error {
+func RenameUserTx(ctx context.Context, tx *sql.Tx, oldUsername, newUsername string) error {
 	if tx == nil {
 		return errors.New("audit transaction unavailable")
 	}

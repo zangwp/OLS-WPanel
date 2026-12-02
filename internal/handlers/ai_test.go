@@ -204,7 +204,7 @@ func TestAIUserErrorSuggestsLogDownloadOnlyForLargeLogTimeout(t *testing.T) {
 func TestNormalizeAISettingsDefaultsDeepSeekV4Pro(t *testing.T) {
 	settings, err := normalizeAISettingsRequest(models.AISettingsRequest{
 		Enabled: true,
-	}, false, "zh-CN")
+	}, nil, "zh-CN")
 	if err != nil {
 		t.Fatalf("normalizeAISettingsRequest() error = %v", err)
 	}
@@ -223,19 +223,62 @@ func TestNormalizeAISettingsDefaultsDeepSeekV4Pro(t *testing.T) {
 }
 
 func TestNormalizeAISettingsRejectsUnknownProvider(t *testing.T) {
-	_, err := normalizeAISettingsRequest(models.AISettingsRequest{Provider: "bad"}, false, "zh-CN")
+	_, err := normalizeAISettingsRequest(models.AISettingsRequest{Provider: "bad"}, nil, "zh-CN")
 	if err == nil {
 		t.Fatal("expected unknown provider to be rejected")
 	}
 }
 
 func TestNormalizeAISettingsCapsTimeout(t *testing.T) {
-	settings, err := normalizeAISettingsRequest(models.AISettingsRequest{TimeoutSeconds: 999}, false, "zh-CN")
+	settings, err := normalizeAISettingsRequest(models.AISettingsRequest{TimeoutSeconds: 999}, nil, "zh-CN")
 	if err != nil {
 		t.Fatalf("normalizeAISettingsRequest() error = %v", err)
 	}
 	if settings.TimeoutSeconds != aiProviderMaxTimeoutSeconds {
 		t.Fatalf("timeout = %d, want %d", settings.TimeoutSeconds, aiProviderMaxTimeoutSeconds)
+	}
+}
+
+func TestAIStoredKeyIsBoundToProviderAndEndpoint(t *testing.T) {
+	current := &models.AISettings{Provider: "openai_compatible", BaseURL: "https://example.invalid/v1/", APIKey: "fixture-existing-key"}
+	req := models.AISettingsRequest{Provider: current.Provider, BaseURL: "https://example.invalid/v1", Model: "new-model"}
+	settings, err := normalizeAISettingsRequest(req, current, "zh-CN")
+	if err != nil || settings.APIKey != current.APIKey {
+		t.Fatal("editing the model lost the saved key", err)
+	}
+	for _, req := range []models.AISettingsRequest{
+		{Provider: "openai", BaseURL: current.BaseURL},
+		{Provider: current.Provider, BaseURL: "https://other.invalid/v1"},
+		{Provider: current.Provider, BaseURL: "https://example.invalid/other", APIKey: maskAIKey(current.APIKey)},
+	} {
+		if _, err := normalizeAISettingsRequest(req, current, "en-US"); err == nil {
+			t.Fatal("changing the endpoint must require a new key")
+		}
+		req.APIKey = "fixture-new-key"
+		settings, err := normalizeAISettingsRequest(req, current, "en-US")
+		if err != nil || settings.APIKey != req.APIKey {
+			t.Fatal("explicit replacement key was not accepted", err)
+		}
+	}
+}
+
+func TestAISettingsPreserveConcurrentKeyRotation(t *testing.T) {
+	setupAIRetentionDB(t)
+	old, err := loadAISettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := *old
+	rotated.APIKey = "fixture-rotated-key"
+	if err := saveAISettings(&rotated, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAISettings(old, old); !errors.Is(err, errAICredentialsChanged) {
+		t.Fatalf("stale save returned %v", err)
+	}
+	current, err := loadAISettings()
+	if err != nil || current.APIKey != rotated.APIKey {
+		t.Fatal("the newer key was lost", err)
 	}
 }
 

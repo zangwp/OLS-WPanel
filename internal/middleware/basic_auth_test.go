@@ -18,8 +18,9 @@ func TestBasicAuthRejectsRequestWhenBanStatusCannotBeRead(t *testing.T) {
 		IsBanned: func(string) (bool, error) {
 			return false, errors.New("database unavailable")
 		},
-		RecordAttempt: func(string, string) {
+		RecordAttempt: func(string, string) error {
 			recorded = true
+			return nil
 		},
 	}))
 	router.GET("/panel", func(c *gin.Context) {
