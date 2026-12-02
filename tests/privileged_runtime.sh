@@ -12,3 +12,5 @@ sudo unshare --mount --propagation private env OLS_WPANEL_TEST_MOUNT=1 \
 grep -Fq -- '--- PASS: TestSiteBackupDetachedMountRecoveryLinux ' "$mount_log"
 sudo "$test_binary" -test.run '^TestOLSWebAdminReadAccessLinux$' -test.count=1 -test.v | tee "$RUNNER_TEMP/ols-webadmin-read.log"
 grep -Fq -- '--- PASS: TestOLSWebAdminReadAccessLinux ' "$RUNNER_TEMP/ols-webadmin-read.log"
+sudo "$test_binary" -test.run '^TestLiteSpeedCachePluginParentOwnership$' -test.count=1 -test.v | tee "$RUNNER_TEMP/plugin-parent-ownership.log"
+grep -Fq -- '--- PASS: TestLiteSpeedCachePluginParentOwnership ' "$RUNNER_TEMP/plugin-parent-ownership.log"

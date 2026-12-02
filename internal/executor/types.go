@@ -94,6 +94,7 @@ type EnableSitePayload struct {
 
 type EnableSSLPayload struct {
 	Site        *models.Website `json:"-"`
+	Reissue     bool            `json:"-"`
 	Mode        string          `json:"mode"`
 	Certificate string          `json:"certificate"`
 	PrivateKey  string          `json:"private_key"`

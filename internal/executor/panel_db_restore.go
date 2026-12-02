@@ -32,25 +32,29 @@ type PanelDBRestoreStatus struct {
 	SafeBackupName    string `json:"safe_backup_name,omitempty"`
 	UpdatedAt         string `json:"updated_at"`
 	DatabaseUntouched bool   `json:"database_untouched,omitempty"`
+	RequiresRecovery  bool   `json:"requires_recovery,omitempty"`
 }
 
 type panelDBRestorePlan struct {
-	ID         string `json:"id"`
-	RequestID  string `json:"request_id,omitempty"`
-	DBPath     string `json:"db_path"`
-	BackupPath string `json:"backup_path"`
-	SafeBackup string `json:"safe_backup"`
-	StatusPath string `json:"status_path"`
-	PlanPath   string `json:"plan_path"`
-	HealthURL  string `json:"health_url"`
-	InputDir   string `json:"input_dir,omitempty"`
+	ID                string `json:"id"`
+	RequestID         string `json:"request_id,omitempty"`
+	DBPath            string `json:"db_path"`
+	BackupPath        string `json:"backup_path"`
+	SafeBackup        string `json:"safe_backup"`
+	StatusPath        string `json:"status_path"`
+	PlanPath          string `json:"plan_path"`
+	HealthURL         string `json:"health_url"`
+	InputDir          string `json:"input_dir,omitempty"`
+	VerifyStartup     bool   `json:"verify_startup,omitempty"`
+	StartupAuthorized bool   `json:"startup_authorized,omitempty"`
 }
 
 var (
-	ErrInvalidPanelDBRestoreBackup = errors.New("无法安全恢复此备份")
-	panelDBRestorePreparing        atomic.Bool
-	panelLifecycleMu               sync.Mutex
-	panelDBRestoreCommand          = func(name string, args ...string) error {
+	ErrInvalidPanelDBRestoreBackup  = errors.New("无法安全恢复此备份")
+	ErrPanelDBRestoreHandoffUnknown = errors.New("无法确认独立恢复任务是否启动，已保留恢复文件")
+	panelDBRestorePreparing         atomic.Bool
+	panelLifecycleMu                sync.Mutex
+	panelDBRestoreCommand           = func(name string, args ...string) error {
 		timeout := 95 * time.Second
 		if name == "systemd-run" {
 			timeout = 10 * time.Second
@@ -102,20 +106,71 @@ func PendingPanelDBRestorePath(cfg *config.Config) string {
 	return pendingPanelDBRestorePath(cfg, ReconcilePanelDBRestoreStatus(cfg))
 }
 
+// An old worker grants both phases with a terminal success. New workers grant
+// startup hooks explicitly, then commit the result before ordinary work runs.
+func PanelDBRestoreDecision(cfg *config.Config, planPath string, final bool) (bool, error) {
+	status := ReconcilePanelDBRestoreStatus(cfg)
+	if status.ID == "" || planPath != filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+status.ID+".json") {
+		return false, errors.New("无法确认恢复计划的状态，请保留恢复文件并检查日志")
+	}
+	switch status.Status {
+	case "success", "rolled_back":
+		return panelDBRestoreCommitted(planPath, status.ID)
+	case "running":
+	default:
+		return false, fmt.Errorf("恢复未获验收 (%s): %s", status.Status, status.Message)
+	}
+	var plan panelDBRestorePlan
+	data, err := os.ReadFile(planPath)
+	if err != nil || json.Unmarshal(data, &plan) != nil || plan.PlanPath != planPath || plan.ID != status.ID {
+		// A successful worker may have finished and removed the plan since
+		// the status read. Only its matching durable result permits progress.
+		latest := ReadPanelDBRestoreStatus(cfg)
+		if latest.ID == status.ID && (latest.Status == "success" || latest.Status == "rolled_back") {
+			return panelDBRestoreCommitted(planPath, status.ID)
+		}
+		return false, errors.New("无法读取或核对数据库恢复计划")
+	}
+	return !final && plan.VerifyStartup && plan.StartupAuthorized, nil
+}
+
+func panelDBRestoreCommitted(planPath, id string) (bool, error) {
+	// A renamed status file is visible before the worker's directory sync
+	// completes. The worker only removes the plan after that sync succeeds.
+	_, err := os.Lstat(planPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil || !panelDBRestoreUnitInactive("ols-wpanel-db-restore-"+id+".service") {
+		return false, err
+	}
+	if _, err := os.Lstat(planPath); errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, errors.New("恢复任务已退出但仍留有验收计划，请核对恢复结果")
+}
+
 func pendingPanelDBRestorePath(cfg *config.Config, status PanelDBRestoreStatus) string {
-	if cfg == nil || status.ID == "" || (status.Status != "running" && status.Status != "failed") {
+	if cfg == nil || cfg.Panel.DataDir == "" {
 		return ""
 	}
-	for _, ch := range status.ID {
-		if ch < '0' || ch > '9' {
-			return ""
+	// The plan is published first. Its presence must also protect a host
+	// whose status was lost, corrupted or still belongs to the previous job.
+	entries, err := os.ReadDir(cfg.Panel.DataDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return PanelDBRestoreStatusPath(cfg)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		id := strings.TrimSuffix(strings.TrimPrefix(name, "panel-db-restore-"), ".json")
+		if name == "panel-db-restore-"+id+".json" && id != "" && strings.Trim(id, "0123456789") == "" {
+			return filepath.Join(cfg.Panel.DataDir, name)
 		}
 	}
-	path := filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+status.ID+".json")
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return ""
+	if (status.Status == "running" || status.RequiresRecovery) && status.ID != "" && strings.Trim(status.ID, "0123456789") == "" {
+		return filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+status.ID+".json")
 	}
-	return path
+	return ""
 }
 
 func ReconcilePanelDBRestoreStatus(cfg *config.Config) PanelDBRestoreStatus {
@@ -139,6 +194,7 @@ func reconcilePanelDBRestoreStatus(cfg *config.Config, status PanelDBRestoreStat
 		return latest
 	}
 	status.Status = "failed"
+	status.RequiresRecovery = true
 	status.Message = "面板数据库恢复任务意外中断，请检查面板状态后重试"
 	status.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	_ = writePanelDBRestoreJSON(PanelDBRestoreStatusPath(cfg), status)
@@ -250,7 +306,7 @@ func StartPanelDBRestore(cfg *config.Config, configPath, backupPath, requestID s
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 	planPath := filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+id+".json")
 	status := PanelDBRestoreStatus{ID: id, RequestID: requestID, Status: "running", Message: "面板数据库恢复中", SafeBackupName: filepath.Base(safeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
-	plan := panelDBRestorePlan{ID: id, RequestID: requestID, DBPath: cfg.SQLite.Path, BackupPath: selected, SafeBackup: safeInput, StatusPath: PanelDBRestoreStatusPath(cfg), PlanPath: planPath, HealthURL: healthURL(cfg), InputDir: inputs}
+	plan := panelDBRestorePlan{ID: id, RequestID: requestID, DBPath: cfg.SQLite.Path, BackupPath: selected, SafeBackup: safeInput, StatusPath: PanelDBRestoreStatusPath(cfg), PlanPath: planPath, HealthURL: healthURL(cfg), InputDir: inputs, VerifyStartup: true}
 	if err := writePanelDBRestoreJSON(planPath, plan); err != nil {
 		return PanelDBRestoreStatus{}, err
 	}
@@ -278,7 +334,7 @@ func StartPanelDBRestore(cfg *config.Config, configPath, backupPath, requestID s
 	if err := panelDBRestoreCommand("systemd-run", "--unit", unit, "--collect", "--property", "Type=exec", "--property", "KillMode=process", executable, "--config", configPath, "--panel-db-restore-plan", planPath); err != nil {
 		if current := ReadPanelDBRestoreStatus(cfg); current.ID != id || current.Status != "running" || !panelDBRestoreUnitInactive(unit+".service") {
 			handOff()
-			return PanelDBRestoreStatus{}, fmt.Errorf("无法确认独立恢复任务是否启动，已保留恢复文件: %w", err)
+			return PanelDBRestoreStatus{}, fmt.Errorf("%w: %w", ErrPanelDBRestoreHandoffUnknown, err)
 		}
 		status.Status, status.Message, status.UpdatedAt = "failed", "无法启动独立恢复任务", time.Now().UTC().Format(time.RFC3339)
 		_ = writePanelDBRestoreJSON(plan.StatusPath, status)
@@ -336,15 +392,19 @@ func RunPanelDBRestorePlan(cfg *config.Config, planPath string) error {
 
 	fail := func(message string) error {
 		keepInputs = true
-		_ = writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, RequestID: plan.RequestID, Status: "failed", Message: message, DatabaseUntouched: !replaceAttempted, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+		_ = writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, RequestID: plan.RequestID, Status: "failed", Message: message, DatabaseUntouched: !replaceAttempted, RequiresRecovery: replaceAttempted, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
 		return errors.New(message)
 	}
 	finish := func(status, message string) error {
 		err := writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, RequestID: plan.RequestID, Status: status, Message: message, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
-		if err != nil {
-			keepInputs = true
+		if err == nil {
+			return nil
 		}
-		return err
+		message = "无法保存面板数据库恢复结果，恢复文件已保留，请人工核对: " + err.Error()
+		if stopErr := panelDBRestoreStopAndWait(panelRollbackStopTimeout); stopErr != nil {
+			message += "。无法确认面板已停止: " + stopErr.Error()
+		}
+		return fail(message)
 	}
 	if err := validatePanelDBRestoreInputs(cfg, plan, uid); err != nil {
 		return fail("恢复输入校验失败，未替换数据库: " + err.Error())
@@ -361,7 +421,8 @@ func RunPanelDBRestorePlan(cfg *config.Config, planPath string) error {
 	if err := restoreDBFile(cfg, plan.BackupPath); err != nil {
 		return fail("替换面板数据库失败，面板保持停止，恢复前安全备份已保留: " + err.Error())
 	}
-	if err := panelDBRestoreCommand("systemctl", "start", "ols-wpanel"); err == nil && panelDBRestoreWaitHealth(plan.HealthURL, 60*time.Second) == nil {
+	startupAuthorized, startErr := startPanelForDBRestore(plan)
+	if startErr == nil {
 		return finish("success", "面板数据库恢复成功")
 	}
 
@@ -370,16 +431,42 @@ func RunPanelDBRestorePlan(cfg *config.Config, planPath string) error {
 	if err := panelDBRestoreStopAndWait(panelRollbackStopTimeout); err != nil {
 		return fail("恢复后的面板无法正常启动，且停止服务失败；未覆盖正在使用的数据库，恢复前安全备份已保留，请人工处理")
 	}
+	if startupAuthorized {
+		// Startup hooks may have changed host files. Rolling back SQLite alone
+		// could leave it inconsistent with those changes.
+		return fail("数据库已替换，但面板启动验收失败。服务已停止，恢复前安全备份已保留，请检查启动日志与主机配置: " + startErr.Error())
+	}
 	if err := restoreDBFile(cfg, plan.SafeBackup); err != nil {
 		return fail("恢复后的面板无法正常启动，恢复安全备份也失败，请人工处理: " + err.Error())
 	}
-	if err := panelDBRestoreCommand("systemctl", "start", "ols-wpanel"); err != nil || panelDBRestoreWaitHealth(plan.HealthURL, 60*time.Second) != nil {
+	if _, err := startPanelForDBRestore(plan); err != nil {
 		if stopErr := panelDBRestoreStopAndWait(panelRollbackStopTimeout); stopErr != nil {
 			return fail("安全备份已复制回去，但无法确认面板已停止，请人工处理: " + stopErr.Error())
 		}
 		return fail("恢复后的面板无法正常启动；安全备份已复制回去，但面板仍未恢复健康，请人工处理")
 	}
 	return finish("rolled_back", "所选备份恢复失败，已自动恢复操作前的面板数据库")
+}
+
+func startPanelForDBRestore(plan panelDBRestorePlan) (startupAuthorized bool, err error) {
+	plan.VerifyStartup = true
+	plan.StartupAuthorized = false
+	if err := writePanelDBRestoreJSON(plan.PlanPath, plan); err != nil {
+		return false, err
+	}
+	if err := panelDBRestoreCommand("systemctl", "start", "ols-wpanel"); err != nil {
+		return false, err
+	}
+	if err := panelDBRestoreWaitHealth(plan.HealthURL, time.Minute); err != nil {
+		return false, err
+	}
+	// A failed directory sync can follow a successful rename. From the
+	// moment publication is attempted, hooks may have changed host files.
+	plan.StartupAuthorized = true
+	if err := writePanelDBRestoreJSON(plan.PlanPath, plan); err != nil {
+		return true, err
+	}
+	return true, panelDBRestoreWaitHealth(strings.TrimSuffix(plan.HealthURL, "/healthz")+"/readyz", 5*time.Minute)
 }
 
 func validatePanelDBRestoreInputs(cfg *config.Config, plan panelDBRestorePlan, uid uint32) error {
@@ -413,6 +500,9 @@ func waitPanelDBRestoreHealth(rawURL string, timeout time.Duration) error {
 	for time.Now().Before(deadline) {
 		if last = panelDBRestoreHealthCheck(rawURL); last == nil {
 			return nil
+		}
+		if panelDBRestoreUnitInactive("ols-wpanel.service") {
+			return fmt.Errorf("面板服务已退出: %w", last)
 		}
 		time.Sleep(time.Second)
 	}

@@ -2,9 +2,11 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -12,13 +14,16 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 )
 
-// BackupDatabase creates a consistent online backup with VACUUM INTO.
+// BackupDatabase checks the VACUUM INTO snapshot before publishing that same file.
 func BackupDatabase(backupDir string) (string, error) {
-	return backupDatabaseAt(backupDir, time.Now())
+	return backupDatabaseAt(backupDir, time.Now(), syncBackupDirectory)
 }
 
-func backupDatabaseAt(backupDir string, now time.Time) (string, error) {
-	if err := os.MkdirAll(backupDir, 0700); err != nil {
+func backupDatabaseAt(backupDir string, now time.Time, syncDir func(string) error) (string, error) {
+	if backupDir == "" {
+		return "", errors.New("备份目录为空")
+	}
+	if err := ensureBackupDirectory(filepath.Clean(backupDir), syncDir); err != nil {
 		return "", fmt.Errorf("创建备份目录失败: %w", err)
 	}
 
@@ -38,6 +43,13 @@ func backupDatabaseAt(backupDir string, now time.Time) (string, error) {
 	if err := VerifyDBBackup(staged); err != nil {
 		return "", err
 	}
+	snapshot, err := os.OpenFile(staged, os.O_RDWR, 0)
+	if err != nil {
+		return "", err
+	}
+	if err := errors.Join(snapshot.Sync(), snapshot.Close()); err != nil {
+		return "", fmt.Errorf("写入备份文件失败: %w", err)
+	}
 	for collision := 0; collision < 10000; collision++ {
 		name := fmt.Sprintf("panel_%s.db", ts)
 		if collision > 0 {
@@ -49,9 +61,48 @@ func backupDatabaseAt(backupDir string, now time.Time) (string, error) {
 		} else if err != nil {
 			return "", fmt.Errorf("发布备份文件失败: %w", err)
 		}
+		if err := syncDir(backupDir); err != nil {
+			return "", fmt.Errorf("备份文件已创建，无法确认目录已写入磁盘: %w", err)
+		}
 		return candidate, nil
 	}
 	return "", fmt.Errorf("同一时间的备份文件过多，请稍后重试")
+}
+
+func ensureBackupDirectory(dir string, syncDir func(string) error) error {
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s 不是目录", dir)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return err
+	}
+	if err := ensureBackupDirectory(parent, syncDir); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
+func syncBackupDirectory(dir string) error {
+	// The deployed panel runs on Linux. Windows cannot flush an os.Open directory handle.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 // DBBackupInfo describes a panel database backup file.

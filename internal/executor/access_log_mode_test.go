@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -9,22 +8,15 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/models"
-	_ "modernc.org/sqlite"
 )
 
 func withAccessLogModeStubs(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
+	openTestDB(t)
+	id := insertRegenTestWebsite(t, "example.com", filepath.Join(t.TempDir(), "site.conf"), "active")
+	if _, err := database.GetDB().Exec("UPDATE websites SET access_log_mode='error_only' WHERE id=?", id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE websites (id INTEGER PRIMARY KEY, status TEXT NOT NULL, access_log_mode TEXT NOT NULL, updated_at DATETIME);
-		INSERT INTO websites(id,status,access_log_mode) VALUES (1,'active','error_only')`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	oldDB := database.DB
-	database.DB = db
 	oldConfig := config.AppConfig
 	config.AppConfig = &config.Config{
 		Panel: config.PanelConfig{BackupDir: t.TempDir()},
@@ -34,8 +26,6 @@ func withAccessLogModeStubs(t *testing.T) {
 	t.Cleanup(func() {
 		persistAccessLogMode, applyAccessLogOLSVHost = oldPersist, oldApply
 		config.AppConfig = oldConfig
-		database.DB = oldDB
-		db.Close()
 	})
 }
 

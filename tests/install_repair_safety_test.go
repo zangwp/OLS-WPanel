@@ -37,6 +37,13 @@ flock -sn "${DB_PATH}.maintenance.lock" true
 touch "$3/panel-db-restore-123.json"
 if lock_repair_database; then exit 1; fi
 rm "$3/panel-db-restore-123.json"
+for status in '{"id":"123","status":"running"}' '{"id":"123","status":"failed","requires_recovery":true}'; do
+    printf '%s\n' "$status" > "$3/panel-db-restore-status.json"
+    if lock_repair_database; then exit 1; fi
+done
+mv "$3/panel-db-restore-status.json" "$3/reviewed-restore-status.json"
+lock_repair_database
+flock -u 8
 touch "${DB_PATH}.install-repair.pending"
 if lock_repair_database; then exit 1; fi
 `

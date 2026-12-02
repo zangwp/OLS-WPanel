@@ -2,6 +2,7 @@ package executor
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -616,6 +618,7 @@ func TestShouldFetchForAutoUpdate(t *testing.T) {
 	waitingSig := autoUpdateSettings{
 		LastCheckAt:              now.Add(-time.Hour),
 		LastStatus:               "waiting",
+		LastStage:                "waiting_signature",
 		LastSignatureWaitVersion: "v1.2.4",
 		LastSignatureWaitAt:      now.Add(-30 * time.Minute),
 		SignatureTimeout:         120 * time.Minute,
@@ -623,16 +626,215 @@ func TestShouldFetchForAutoUpdate(t *testing.T) {
 	if !shouldFetchForAutoUpdate(waitingSig, now) {
 		t.Fatal("signature waiting should bypass 24 hour fetch interval")
 	}
+	waitingSig.SignatureTimeout = 5 * time.Minute
+	if !shouldFetchForAutoUpdate(waitingSig, now) {
+		t.Fatal("signature deadline must be handled on the next eligible tick")
+	}
 	releaseReady := autoUpdateSettings{
 		LastCheckAt:       now.Add(-time.Hour),
 		LastStatus:        "waiting",
 		LastStage:         "waiting_release_delay",
 		LastTargetVersion: "v1.2.4",
-		LastAttemptAt:     now.Add(-20 * time.Minute),
+		LastAttemptAt:     now.Add(-time.Minute),
+		TargetFirstSeenAt: now.Add(-20 * time.Minute),
 		ReleaseDelay:      15 * time.Minute,
 	}
 	if !shouldFetchForAutoUpdate(releaseReady, now) {
 		t.Fatal("release delay completion should bypass 24 hour fetch interval")
+	}
+}
+
+func TestAutoUpdateReleaseAndSignatureClocks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the panel updater runs on Linux")
+	}
+	openTestDB(t)
+	preservePanelUpdateStatus(t)
+	cfg := &config.Config{}
+	cfg.Panel.DataDir = t.TempDir()
+	setSecuritySetting("panel_auto_update_enabled", "true")
+	setSecuritySetting("panel_auto_update_window", "00:00-23:59")
+	setSecuritySetting("panel_auto_update_signature_timeout_minutes", "5")
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			t.Errorf("unexpected asset request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		tag, assets := "v2.2.10", "[]"
+		switch requests.Add(1) {
+		case 5:
+			// Stop this fixture at asset resolution, before any download.
+			assets = fmt.Sprintf(`[{"name":"ols-wpanel-linux-%s.sha256.sig","browser_download_url":"https://fixture.invalid/sig"}]`, runtime.GOARCH)
+		case 6:
+			tag = "v2.3.0"
+		case 7:
+			tag = "v2.2.11"
+		}
+		fmt.Fprintf(w, `{"tag_name":%q,"assets":%s}`, tag, assets)
+	}))
+	t.Cleanup(server.Close)
+	setSecuritySetting("github_proxy", server.URL)
+	tick := func(n int32, stage, status, version string) autoUpdateSettings {
+		t.Helper()
+		runPanelAutoUpdateCheck("v2.2.9", "", cfg)
+		state := readAutoUpdateSettings()
+		if requests.Load() != n || state.LastStage != stage || state.LastStatus != status || state.LastTargetVersion != version {
+			t.Fatalf("tick %d: requests=%d stage=%q status=%q target=%q", n, requests.Load(), state.LastStage, state.LastStatus, state.LastTargetVersion)
+		}
+		return state
+	}
+	tick(1, "waiting_release_delay", "waiting", "v2.2.10")
+	// Advance only the durable first-seen timestamp to avoid wall-clock sleeps.
+	seen := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+	if _, err := database.GetDB().Exec(`UPDATE security_settings SET updated_at=? WHERE skey='panel_auto_update_last_target_version'`, seen.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	start := tick(2, "waiting_signature", "waiting", "v2.2.10")
+	next := tick(3, "waiting_signature", "waiting", "v2.2.10")
+	if !next.TargetFirstSeenAt.Equal(seen) || start.LastSignatureWaitAt.IsZero() || !next.LastSignatureWaitAt.Equal(start.LastSignatureWaitAt) {
+		t.Fatal("signature polling reset the release or signature clock")
+	}
+	setSecuritySetting("panel_auto_update_signature_wait_at", time.Now().Add(-10*time.Minute).Format(time.RFC3339))
+	tick(4, "waiting_signature", "failed", "v2.2.10")
+	// Once a late signature arrives and cooldown expires, the executor must
+	// consume this response, even when the next latest lookup would be v2.3.0.
+	yesterday := time.Now().Add(-25 * time.Hour).Format(time.RFC3339)
+	setSecuritySetting("panel_auto_update_last_attempt_at", yesterday)
+	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
+	tick(5, "resolve_assets", "failed", "v2.2.10")
+	setSecuritySetting("panel_auto_update_last_attempt_at", yesterday)
+	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
+	tick(6, "version_policy", "skipped", "v2.3.0")
+	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
+	changed := tick(7, "waiting_release_delay", "waiting", "v2.2.11")
+	if !changed.TargetFirstSeenAt.After(seen) {
+		t.Fatal("a new eligible release inherited the previous release's age")
+	}
+}
+
+func TestManualPanelUpdateRequiresConfirmedRelease(t *testing.T) {
+	for _, tag := range []string{"", "latest", "v02.2.10"} {
+		if _, err := ExecutePanelUpdate(PanelUpdateOptions{ExpectedVersion: tag}); !errors.Is(err, ErrPanelUpdateConfirmationRequired) {
+			t.Fatalf("unconfirmed version %q accepted: %v", tag, err)
+		}
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("the panel updater runs on Linux")
+	}
+	openTestDB(t)
+	preservePanelUpdateStatus(t)
+	cfg := &config.Config{}
+	cfg.Panel.DataDir = t.TempDir()
+	var count atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			t.Errorf("unexpected download: %v", r.URL)
+		}
+		switch count.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"tag_name":"v2.3.0"}`)
+		case 2:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			fmt.Fprint(w, `{"tag_name":"v2.2.10"}`)
+		}
+	}))
+	defer server.Close()
+	opts := PanelUpdateOptions{Trigger: "manual", ExpectedVersion: "v2.2.10", CurrentVersion: "v2.2.9", Proxy: server.URL, Config: cfg}
+	for range 2 {
+		if _, err := ExecutePanelUpdate(opts); !errors.Is(err, ErrPanelUpdateTargetChanged) {
+			t.Fatalf("a changed or removed tag was accepted: %v", err)
+		}
+	}
+	if _, err := ExecutePanelUpdate(opts); err == nil || !strings.Contains(err.Error(), "二进制文件") {
+		t.Fatalf("matching release did not reach asset resolution: %v", err)
+	}
+}
+
+func TestWithdrawnAutoUpdateCandidateClearsBothClocks(t *testing.T) {
+	openTestDB(t)
+	setSecuritySetting("panel_auto_update_enabled", "true")
+	setSecuritySetting("panel_auto_update_window", "00:00-23:59")
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusBadGateway)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(responseCode.Load()))
+		fmt.Fprint(w, `{"tag_name":"v2.2.9"}`)
+	}))
+	defer server.Close()
+	setSecuritySetting("github_proxy", server.URL)
+	for _, withdrawn := range []int32{http.StatusOK, http.StatusNotFound} {
+		old := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+		recordPanelUpdateStage("auto", "v2.2.10", "waiting_signature", "waiting", "waiting")
+		setSecuritySetting("panel_auto_update_signature_wait_version", "v2.2.10")
+		setSecuritySetting("panel_auto_update_signature_wait_at", old)
+		responseCode.Store(http.StatusBadGateway)
+		runPanelAutoUpdateCheck("v2.2.9", "", nil)
+		if got := readAutoUpdateSettings(); got.LastTargetVersion != "v2.2.10" || got.LastStatus != "waiting" {
+			t.Fatalf("a transient error cleared the candidate: %+v", got)
+		}
+		responseCode.Store(withdrawn)
+		runPanelAutoUpdateCheck("v2.2.9", "", nil)
+		got := readAutoUpdateSettings()
+		if got.LastStage != "no_update" || got.LastTargetVersion != "" || !got.LastSignatureWaitAt.IsZero() ||
+			got.LastSignatureWaitVersion != "" || shouldFetchForAutoUpdate(got, time.Now()) {
+			t.Fatalf("withdrawal %d left pending state: %+v", withdrawn, got)
+		}
+		if _, wait := shouldWaitForReleaseDelay(got, "v2.2.10"); !wait {
+			t.Fatalf("reappearing release bypassed maturity after withdrawal %d", withdrawn)
+		}
+	}
+}
+
+func TestAutoUpdateRechecksPolicyAfterMetadataLookup(t *testing.T) {
+	openTestDB(t)
+	preservePanelUpdateStatus(t)
+	cfg := &config.Config{}
+	cfg.Panel.DataDir = t.TempDir()
+	for _, tc := range []struct{ key, value, stage string }{
+		{"enabled", "false", "policy_changed"},
+		{"mode", "patch_only", "version_policy"},
+		{"window", time.Now().Add(6*time.Hour).Format("15:04") + "-" + time.Now().Add(7*time.Hour).Format("15:04"), "outside_window"},
+		{"release_delay_minutes", "120", "waiting_release_delay"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			setSecuritySetting("panel_auto_update_enabled", "true")
+			setSecuritySetting("panel_auto_update_mode", "all_stable")
+			setSecuritySetting("panel_auto_update_window", "00:00-23:59")
+			setSecuritySetting("panel_auto_update_release_delay_minutes", "15")
+			setSecuritySetting("panel_auto_update_last_check_at", "")
+			recordPanelUpdateStage("auto", "v2.3.0", "waiting_signature", "waiting", "waiting")
+			if _, err := database.GetDB().Exec(`UPDATE security_settings SET updated_at=? WHERE skey='panel_auto_update_last_target_version'`, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)); err != nil {
+				t.Fatal(err)
+			}
+			oldSetting := readSecuritySetting("panel_auto_update_" + tc.key)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				setSecuritySetting("panel_auto_update_"+tc.key, tc.value)
+				fmt.Fprint(w, `{"tag_name":"v2.3.0"}`)
+			}))
+			defer server.Close()
+			setSecuritySetting("github_proxy", server.URL)
+			runPanelAutoUpdateCheck("v2.2.9", "", cfg)
+			if stage := readAutoUpdateSettings().LastStage; stage != tc.stage {
+				t.Fatalf("persisted policy update ignored: stage %s, want %s", stage, tc.stage)
+			}
+			setSecuritySetting("panel_auto_update_"+tc.key, oldSetting)
+			opts := PanelUpdateOptions{Trigger: "auto", CurrentVersion: "v2.2.9"}
+			if !allowAutoUpdateRelease(readAutoUpdateSettings(), opts.CurrentVersion, "v2.3.0") {
+				t.Fatal("a mature, permitted version should be allowed to download")
+			}
+			setSecuritySetting("panel_auto_update_"+tc.key, tc.value)
+			err := installApprovedPanelBinary(opts, "v2.3.0", "/unused", func(string) error {
+				t.Error("installation proceeded after policy changed during download")
+				return nil
+			})
+			if !errors.Is(err, errAutoUpdateDeferred) || SnapshotPanelUpdateStatus().Running {
+				t.Fatalf("installation after policy change: err=%v status=%+v", err, SnapshotPanelUpdateStatus())
+			}
+		})
 	}
 }
 

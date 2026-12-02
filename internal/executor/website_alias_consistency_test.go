@@ -37,8 +37,8 @@ func setupWebsiteAliasTest(t *testing.T) *models.Website {
 	}
 	if _, err := database.GetDB().Exec(`INSERT INTO websites
 		(id,name,domain,aliases,status,site_type,system_user,web_root,log_dir,db_name,db_user,lsphp_socket_path,ols_vhost_config_path)
-		VALUES (91,'alias','example.com','www.example.com','active','wordpress','wp_alias',?,'','db','wp_alias',?,?)`,
-		site.WebRoot, site.LSPHPSocketPath, site.OLSVHostConfigPath); err != nil {
+		VALUES (91,'alias','example.com','www.example.com','active','wordpress','wp_alias',?,?,'db','wp_alias',?,?)`,
+		site.WebRoot, site.LogDir, site.LSPHPSocketPath, site.OLSVHostConfigPath); err != nil {
 		t.Fatal(err)
 	}
 	return site

@@ -77,7 +77,7 @@ func (h *WebsiteHandler) VerifySecurityStatus(c *gin.Context) {
 		siteSecurityVerificationError(c, http.StatusServiceUnavailable, "data_unavailable")
 		return
 	}
-	site, err := scanWebsite(db.QueryRowContext(ctx, "SELECT "+websiteCols+" FROM websites WHERE id=?", id).Scan)
+	site, err := database.WebsiteByID(ctx, db, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		siteSecurityVerificationError(c, http.StatusNotFound, "site_not_found")
 		return

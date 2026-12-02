@@ -1009,23 +1009,20 @@ func executeUpdateDomains(task *Task) TaskResult {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
 
-	site := payload.Site
-	if !TryAcquireSiteOpLock(site.ID, "domains") {
-		return TaskResult{Success: false, Message: "网站维护操作尚未结束"}
+	site, release, err := lockSiteVHostSettings(payload.Site, "domains")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	defer ReleaseSiteOpLock(site.ID)
+	defer release()
+	if site.Domain != payload.Site.Domain {
+		return TaskResult{Message: "网站主域名已变化，请刷新后重试"}
+	}
+	// The WordPress prefix is read from wp-config.php by the URL-sync preflight.
+	site.TablePrefix = payload.Site.TablePrefix
 	if blocked, err := database.IsAIDevelopmentAccessBlocking(context.Background(), database.GetDB(), int64(site.ID)); err != nil {
 		return TaskResult{Success: false, Message: "检查 AI 开发授权失败"}
 	} else if blocked {
 		return TaskResult{Success: false, Message: "该网站已开启 AI 开发访问，请先关闭授权"}
-	}
-	if locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain); err != nil {
-		return TaskResult{Success: false, Message: "检查站点迁移锁失败"}
-	} else if locked {
-		return TaskResult{Success: false, Message: "网站正在迁移维护中"}
-	}
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
 	}
 	// Migration and paused-state gates do not depend on backup paths. Check
 	// those first, then keep backup validation fail-closed before any changes.
@@ -1285,6 +1282,7 @@ func executeUpdateDomains(task *Task) TaskResult {
 		}
 
 		*site = proposed
+		*payload.Site = proposed
 
 		msg := fmt.Sprintf("主域名已从 %s 更换为 %s", oldDomain, newDomain)
 		if err := WriteSiteLogrotateConfig(oldDomain, oldLogDir, 0); err != nil {
@@ -1340,6 +1338,7 @@ func executeUpdateDomains(task *Task) TaskResult {
 		return taskFailure("应用 OpenLiteSpeed 配置失败", err)
 	}
 
+	*payload.Site = *site
 	return TaskResult{Success: true, Message: "别名与跳转策略已更新"}
 }
 
@@ -1351,7 +1350,7 @@ var changeWebsiteAliasSettings = updateWebsiteAliasSettings
 
 func updateWebsiteAliasSettings(siteID int, fromAliases, fromMode, toAliases, toMode string) error {
 	result, err := database.GetDB().Exec(
-		"UPDATE websites SET aliases = ?, alias_redirect_mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND aliases = ? AND alias_redirect_mode = ?",
+		"UPDATE websites SET aliases = ?, alias_redirect_mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND COALESCE(aliases,'') = ? AND alias_redirect_mode = ?",
 		toAliases, toMode, siteID, fromAliases, fromMode,
 	)
 	if err != nil {

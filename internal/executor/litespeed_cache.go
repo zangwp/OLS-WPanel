@@ -650,88 +650,37 @@ func deleteRedisKeysByPrefix(prefix string) error {
 }
 
 func RegenerateSiteOLSConfig(siteID int) error {
+	releaseWriter := lockSiteVHostWrite(siteID)
+	defer releaseWriter()
 	db := database.GetDB()
-	var domain, aliases, aliasRedirectMode, siteType, systemUser, webRoot, documentRootSubdir, logDir, accessLogMode, cacheKey, templateVer string
-	var phpPoolPath, phpVersion, olsVHostConfigPath string
-	var sslEnabled, lsCacheEnabled, xmlrpcEnabled, cdnRealIPEnabled int
-	var lsCacheTTL, maxChildren int
-	var sslCertPath, sslKeyPath, status string
-
-	err := db.QueryRow(
-		`SELECT domain, aliases, alias_redirect_mode, site_type, system_user, web_root, document_root_subdir, log_dir, ssl_enabled,
-		        access_log_mode, litespeed_cache_enabled, litespeed_cache_ttl, litespeed_cache_key,
-		        ssl_cert_path, ssl_key_path, template_version, xmlrpc_enabled, lsphp_socket_path, php_version, ols_vhost_config_path, cdn_realip_enabled, status, COALESCE(lsphp_max_children, 0)
-		 FROM websites WHERE id = ?`, siteID,
-	).Scan(&domain, &aliases, &aliasRedirectMode, &siteType, &systemUser, &webRoot, &documentRootSubdir, &logDir, &sslEnabled, &accessLogMode, &lsCacheEnabled, &lsCacheTTL, &cacheKey, &sslCertPath, &sslKeyPath, &templateVer, &xmlrpcEnabled, &phpPoolPath, &phpVersion, &olsVHostConfigPath, &cdnRealIPEnabled, &status, &maxChildren)
-	if err != nil || domain == "" {
-		if err != nil {
-			return fmt.Errorf("查询站点失败(site %d): %w", siteID, err)
-		}
+	site, err := database.WebsiteByID(context.Background(), db, siteID)
+	if err != nil {
+		return fmt.Errorf("查询站点失败(site %d): %w", siteID, err)
+	}
+	if site.Domain == "" {
 		return fmt.Errorf("站点域名为空(site %d)", siteID)
 	}
-	// Backup maintenance owns the static 503 configuration until its explicit
-	// recovery completes. Startup and quota refreshes must not restore PHP.
-	if status == string(models.StatusBackupMaintenance) {
+	// Backup maintenance owns the static 503 configuration until recovery.
+	if site.Status == models.StatusBackupMaintenance {
 		return nil
 	}
-
-	if templateVer == "" {
-		templateVer = "v1.0"
+	if err := loadVHostSettings(site); err != nil {
+		return err
 	}
-	if cacheKey == "" {
-		cacheKey = NewCacheKey()
-		db.Exec("UPDATE websites SET litespeed_cache_key = ? WHERE id = ?", cacheKey, siteID)
-	}
-
-	cfg := config.AppConfig
-	phpRuntime, err := ResolveLSPHPRuntime(phpVersion, false)
-	if err != nil {
-		return fmt.Errorf("PHP 运行时配置无效(site %d): %w", siteID, err)
-	}
-	engine := NewTemplateEngine(cfg.Panel.BackupDir)
-
-	var aliasList []string
-	if aliases != "" {
-		aliasList = strings.Split(aliases, "\n")
-	}
-
-	data := &OLSVHostData{
-		Domain:            domain,
-		Aliases:           aliasList,
-		AliasRedirectMode: aliasRedirectMode,
-		ServerNames:       buildServerNames(domain, aliasList),
-		WebRoot:           EffectiveDocumentRoot(webRoot, siteType, documentRootSubdir),
-		LogDir:            logDir,
-		SystemUser:        systemUser,
-		SiteType:          siteType,
-		PHPProxy:          "unix:" + phpSocketPath(cfg, phpPoolPath, domain),
-		LSPHPBinary:       phpRuntime.LSAPIBinary,
-		TemplateVer:       templateVer,
-		AccessLogMode:     accessLogMode,
-		UseSSL:            sslEnabled == 1,
-		LSCacheEnabled:    lsCacheEnabled == 1,
-		LSCacheTTL:        lsCacheTTL,
-		LSCacheKey:        cacheKey,
-		XMLRPCEnabled:     xmlrpcEnabled == 1,
-		PHPMaxChildren:    maxChildren,
-	}
-	if cdnRealIPEnabled == 1 {
-		groups, _ := GetWebsiteCDNRealIPGroups(siteID)
-		runtime, err := ResolveCDNRealIPRuntime(&models.Website{ID: siteID, CDNRealIPEnabled: true, CDNRealIPGroups: groups})
+	if site.LSCacheKey == "" {
+		err := db.QueryRow(`UPDATE websites SET litespeed_cache_key=CASE WHEN litespeed_cache_key='' THEN ? ELSE litespeed_cache_key END
+			WHERE id=? RETURNING litespeed_cache_key`, NewCacheKey(), siteID).Scan(&site.LSCacheKey)
 		if err != nil {
-			return fmt.Errorf("CDN Real IP 配置无效(site %d): %w", siteID, err)
-		}
-		if runtime.Enabled {
-			data.CDNRealIPEnabled = true
-			data.CDNRealIPHeader = runtime.HeaderName
-			data.CDNRealIPRanges = runtime.IPRanges
-			data.CDNRealIPCompat = runtime.Compatible
+			return fmt.Errorf("保存站点缓存密钥失败(site %d): %w", siteID, err)
 		}
 	}
-	if data.UseSSL {
-		data.SSLCertPath = sslCertPath
-		data.SSLKeyPath = sslKeyPath
+	data, err := olsVHostDataFromSiteChecked(site)
+	if err != nil {
+		return fmt.Errorf("读取 OpenLiteSpeed 站点配置失败(site %d): %w", siteID, err)
 	}
+	cfg := config.AppConfig
+	engine := NewTemplateEngine(cfg.Panel.BackupDir)
+	domain, olsVHostConfigPath := site.Domain, site.OLSVHostConfigPath
 
 	config, err := engine.RenderOLSVHostConfig(data)
 	if err != nil {
@@ -770,7 +719,7 @@ func RegenerateSiteOLSConfig(siteID int) error {
 		return nil
 	}
 
-	if status == string(models.StatusPaused) || status == string(models.StatusMigrated) {
+	if site.Status == models.StatusPaused || site.Status == models.StatusMigrated {
 		// For paused or migrated source sites, refresh inactive config without changing the live link.
 		if err := engine.ApplyOLSVHostConfigKeepDisabled(config, olsVHostConfigPath); err != nil {
 			return fmt.Errorf("应用 OpenLiteSpeed 配置失败(site %d): %w", siteID, err)
@@ -792,32 +741,41 @@ func RegenerateAllSitesOLSConfigs() error {
 		log.Printf("[OpenLiteSpeed重建] 查询网站列表失败: %v", err)
 		return err
 	}
-	defer rows.Close()
-
+	// Release the listing connection before waiting for a writer on any site.
+	type siteEntry struct {
+		id     int
+		status string
+	}
+	var sites []siteEntry
+	for rows.Next() {
+		var entry siteEntry
+		if err := rows.Scan(&entry.id, &entry.status); err != nil {
+			rows.Close()
+			return err
+		}
+		sites = append(sites, entry)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	var failures []string
 	regenerated := 0
 	sawBackupMaintenance, hasLiveReload := false, false
-	for rows.Next() {
-		var siteID int
-		var status string
-		if err := rows.Scan(&siteID, &status); err != nil {
-			failures = append(failures, err.Error())
-			continue
-		}
-		if err := RegenerateSiteOLSConfig(siteID); err != nil {
-			log.Printf("[OpenLiteSpeed重建] 站点 %d 更新失败: %v", siteID, err)
+	for _, site := range sites {
+		if err := RegenerateSiteOLSConfig(site.id); err != nil {
+			log.Printf("[OpenLiteSpeed重建] 站点 %d 更新失败: %v", site.id, err)
 			failures = append(failures, err.Error())
 			continue
 		}
 		regenerated++
-		if status == string(models.StatusBackupMaintenance) {
+		if site.status == string(models.StatusBackupMaintenance) {
 			sawBackupMaintenance = true
-		} else if status != string(models.StatusPaused) && status != string(models.StatusMigrated) {
+		} else if site.status != string(models.StatusPaused) && site.status != string(models.StatusMigrated) {
 			hasLiveReload = true
 		}
-	}
-	if err := rows.Err(); err != nil {
-		failures = append(failures, err.Error())
 	}
 	if len(failures) > 0 {
 		return fmt.Errorf("部分站点 OpenLiteSpeed 配置更新失败: %s", strings.Join(failures, "; "))

@@ -28,7 +28,7 @@ func (h *WebsiteHandler) SecurityStatus(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, models.ErrorResponse("暂时无法检查网站安全状态"))
 		return
 	}
-	site, err := scanWebsite(db.QueryRowContext(ctx, "SELECT "+websiteCols+" FROM websites WHERE id=?", id).Scan)
+	site, err := database.WebsiteByID(ctx, db, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("网站不存在"))
 		return

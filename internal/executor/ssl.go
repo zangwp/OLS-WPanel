@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,16 +52,17 @@ func (u *acmeUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 func executeEnableSSL(task *Task) TaskResult {
 	payload, ok := task.Payload.(*EnableSSLPayload)
-	if !ok {
+	if !ok || payload == nil {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
 
-	site := payload.Site
-	if site == nil {
-		return TaskResult{Success: false, Message: "网站不存在"}
+	site, release, err := lockSiteVHostSettings(payload.Site, "enable_ssl")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
+	defer release()
+	if payload.Reissue && (!site.SSLEnabled || site.SSLCertSource != "auto" || site.Domain != payload.Site.Domain || site.Aliases != payload.Site.Aliases) {
+		return TaskResult{Message: "网站域名或证书设置已变化，请刷新后重新申请证书"}
 	}
 	cfg := config.AppConfig
 	certDir := filepath.Join(cfg.Paths.Certificates, site.Domain)
@@ -183,21 +186,17 @@ func FriendlySSLError(err error) string {
 
 func executeRemoveSSL(task *Task) TaskResult {
 	payload, ok := task.Payload.(*RemoveSSLPayload)
-	if !ok {
+	if !ok || payload == nil {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
 
-	site := payload.Site
-	if site == nil {
-		return TaskResult{Success: false, Message: "网站不存在"}
+	site, release, err := lockSiteVHostSettings(payload.Site, "remove_ssl")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
-	}
-	if locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain); err != nil {
-		return taskFailure("检查网站搬家状态失败", err)
-	} else if locked {
-		return TaskResult{Success: false, Message: "网站正在搬家，不能删除 SSL 证书"}
+	defer release()
+	if !site.SSLEnabled {
+		return TaskResult{Message: "该网站未启用SSL"}
 	}
 
 	return removeSSLCertificate(site, filepath.Join(config.AppConfig.Paths.Certificates, site.Domain))
@@ -613,6 +612,10 @@ func validateWebsiteKeyPair(certPath, keyPath, domain, aliases string) (time.Tim
 	if err != nil {
 		return time.Time{}, err
 	}
+	if (len(leaf.ExtKeyUsage) > 0 || len(leaf.UnknownExtKeyUsage) > 0) &&
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		return time.Time{}, errors.New("证书用途不允许 TLS 服务器认证")
+	}
 	if !time.Now().Before(leaf.NotAfter) {
 		return time.Time{}, errors.New("证书已过期")
 	}
@@ -655,150 +658,56 @@ func websiteCertificateExpiry(leaf *x509.Certificate, domains []string) (time.Ti
 	return leaf.NotAfter, nil
 }
 
-func executeRenewSSL(task *Task) TaskResult {
-	cfg := config.AppConfig
-	db := database.GetDB()
+type sslRenewalCandidate struct {
+	id               int
+	domain, certPath string
+}
 
-	rows, err := db.Query(
-		`SELECT id, name, domain, aliases, alias_redirect_mode, status, system_user, web_root, document_root_subdir, log_dir,
-		        db_name, db_user, lsphp_socket_path, COALESCE(NULLIF(php_version,''),'8.3'), ols_vhost_config_path, site_type, ssl_enabled,
-		        ssl_cert_path, ssl_key_path, ssl_cert_source, template_version, ssl_expires_at
-		 FROM websites WHERE ssl_enabled = 1 AND ssl_cert_path != ''`,
-	)
+func listSSLRenewalCandidates() ([]sslRenewalCandidate, error) {
+	rows, err := database.GetDB().Query(`SELECT w.id, w.domain, w.ssl_cert_path
+        FROM websites w LEFT JOIN site_ssl_renewal r ON r.site_id=w.id
+        WHERE w.status='active' AND w.ssl_enabled=1 AND w.ssl_cert_source='auto'
+            AND w.ssl_cert_path != '' AND COALESCE(r.enabled,1)=1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sites []sslRenewalCandidate
+	for rows.Next() {
+		var site sslRenewalCandidate
+		if err := rows.Scan(&site.id, &site.domain, &site.certPath); err != nil {
+			return nil, err
+		}
+		sites = append(sites, site)
+	}
+	return sites, rows.Err()
+}
+
+func executeRenewSSL(task *Task) TaskResult {
+	sites, err := listSSLRenewalCandidates()
 	if err != nil {
 		log.Printf("查询SSL站点失败: %v", err)
 		return TaskResult{Success: false, Message: "查询SSL站点失败"}
 	}
-	defer rows.Close()
-
-	var renewed []string
-	var failed []string
-	now := time.Now()
-	renewThreshold := now.AddDate(0, 0, 30)
-
-	for rows.Next() {
-		var w models.Website
-		var aliases string
-		var status string
-		var sslEnabled int
-		var sslExpiresAt *time.Time
-		if scanErr := rows.Scan(
-			&w.ID, &w.Name, &w.Domain, &aliases, &w.AliasRedirectMode, &status, &w.SystemUser,
-			&w.WebRoot, &w.DocumentRootSubdir, &w.LogDir, &w.DBName, &w.DBUser, &w.LSPHPSocketPath, &w.PHPVersion,
-			&w.OLSVHostConfigPath, &w.SiteType, &sslEnabled, &w.SSLCertPath, &w.SSLKeyPath, &w.SSLCertSource,
-			&w.TemplateVersion, &sslExpiresAt,
-		); scanErr != nil {
-			failed = append(failed, w.Domain+"(读取失败)")
+	var renewed, failed []string
+	threshold := time.Now().AddDate(0, 0, 30)
+	for _, site := range sites {
+		// Leave sites outside the renewal window available for other operations.
+		expiry, err := websiteRenewalExpiry(site.certPath, site.domain)
+		if err != nil {
+			log.Printf("SSL证书异常 domain=%s: %v", site.domain, err)
+			failed = append(failed, site.domain+"(证书异常)")
 			continue
 		}
-		w.Aliases = aliases
-		w.Status = models.WebsiteStatus(status)
-		w.SSLEnabled = sslEnabled == 1
-		w.SSLExpiresAt = sslExpiresAt
-		if !sslAutoRenewalEligible(&w) {
+		if expiry.After(threshold) {
 			continue
 		}
-
-		enabled, settingErr := database.SiteSSLRenewalEnabled(w.ID)
-		if settingErr != nil {
-			failed = append(failed, w.Domain+"(读取续期设置失败)")
-			continue
+		domain, err := renewDueSiteSSL(site.id, threshold, obtainLegoCert)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s(%s)", site.domain, err))
+		} else if domain != "" {
+			renewed = append(renewed, domain)
 		}
-		if !enabled {
-			continue
-		}
-		expiry, certErr := websiteRenewalExpiry(w.SSLCertPath, w.Domain)
-		if certErr != nil {
-			log.Printf("SSL证书异常 domain=%s: %v", w.Domain, certErr)
-			failed = append(failed, w.Domain+"(证书异常)")
-			continue
-		}
-
-		if expiry.After(renewThreshold) {
-			continue
-		}
-
-		if !TryAcquireSiteOpLock(w.ID, "ssl_renewal") {
-			failed = append(failed, w.Domain+"(网站正在执行其它维护操作)")
-			continue
-		}
-		renewalEnabled, preferenceErr := database.SiteSSLRenewalEnabled(w.ID)
-		if preferenceErr != nil || !renewalEnabled {
-			ReleaseSiteOpLock(w.ID)
-			if preferenceErr != nil {
-				failed = append(failed, w.Domain+"(读取续期设置失败)")
-			}
-			continue
-		}
-		locked, lockErr := SiteMigrationLocked(context.Background(), w.ID, w.Domain)
-		if lockErr != nil || locked {
-			ReleaseSiteOpLock(w.ID)
-			if lockErr != nil {
-				failed = append(failed, w.Domain+"(检查搬家状态失败)")
-			} else {
-				failed = append(failed, w.Domain+"(网站正在搬家)")
-			}
-			continue
-		}
-
-		documentRoot, docRootErr := EnsureEffectiveDocumentRoot(w.WebRoot, w.SiteType, w.DocumentRootSubdir, w.SystemUser)
-		if docRootErr != nil {
-			ReleaseSiteOpLock(w.ID)
-			log.Printf("SSL续期准备验证目录失败 domain=%s: %v", w.Domain, docRootErr)
-			failed = append(failed, w.Domain+"(验证目录失败)")
-			continue
-		}
-
-		certDir := filepath.Join(cfg.Paths.Certificates, w.Domain)
-		stageDir := fmt.Sprintf("%s.pending-%d", certDir, time.Now().UnixNano())
-		if err := os.MkdirAll(stageDir, 0700); err != nil {
-			ReleaseSiteOpLock(w.ID)
-			failed = append(failed, w.Domain+"(准备续期目录失败)")
-			continue
-		}
-		if err := database.RecordSiteSSLRenewal(w.ID, "started"); err != nil {
-			_ = os.RemoveAll(stageDir)
-			ReleaseSiteOpLock(w.ID)
-			failed = append(failed, w.Domain+"(保存续期记录失败)")
-			continue
-		}
-		newExpiry, renewErr := obtainLegoCert(w.Domain, w.Aliases, documentRoot, stageDir)
-		if renewErr != nil {
-			if err := database.RecordSiteSSLRenewal(w.ID, "failed"); err != nil {
-				log.Printf("SSL renewal history: %v", err)
-			}
-			_ = os.RemoveAll(stageDir)
-			ReleaseSiteOpLock(w.ID)
-			log.Printf("SSL续期失败 domain=%s: %v", w.Domain, renewErr)
-			if stateErr := persistSSLRenewalError(w.ID, FriendlySSLError(renewErr)); stateErr != nil {
-				log.Printf("SSL续期错误状态保存失败 domain=%s: %v", w.Domain, stateErr)
-				failed = append(failed, w.Domain+"(续期失败且错误状态未保存)")
-			} else {
-				failed = append(failed, w.Domain+"(续期失败)")
-			}
-			continue
-		}
-		if renewErr = publishSSLCertificate(&w, certDir, stageDir, filepath.Join(certDir, "fullchain.pem"), filepath.Join(certDir, "privkey.pem"), newExpiry, "auto"); renewErr != nil {
-			_ = os.RemoveAll(stageDir)
-			ReleaseSiteOpLock(w.ID)
-			log.Printf("SSL续期发布失败 domain=%s: %v", w.Domain, renewErr)
-			_ = persistSSLRenewalError(w.ID, "SSL 续期发布失败")
-			if err := database.RecordSiteSSLRenewal(w.ID, "failed"); err != nil {
-				log.Printf("SSL renewal history: %v", err)
-			}
-			failed = append(failed, w.Domain+"(续期发布失败)")
-			continue
-		}
-		ReleaseSiteOpLock(w.ID)
-
-		if err := database.RecordSiteSSLRenewal(w.ID, "success"); err != nil {
-			log.Printf("SSL renewal history: %v", err)
-		}
-		renewed = append(renewed, w.Domain)
-	}
-	if err := rows.Err(); err != nil {
-		failed = append(failed, "读取网站列表失败")
-		log.Printf("遍历SSL站点失败: %v", err)
 	}
 
 	msg := fmt.Sprintf("续期完成。成功: %d", len(renewed))
@@ -813,8 +722,87 @@ func executeRenewSSL(task *Task) TaskResult {
 	return TaskResult{Success: len(failed) == 0, Message: msg, Data: map[string]interface{}{"renewed": renewed, "failed": failed}}
 }
 
+// Recheck the certificate and all settings after acquiring the site operation lock.
+func renewDueSiteSSL(id int, threshold time.Time, issue func(string, string, string, string) (time.Time, error)) (string, error) {
+	if !TryAcquireSiteOpLock(id, "ssl_renewal") {
+		return "", errors.New("网站正在执行其它维护操作")
+	}
+	defer ReleaseSiteOpLock(id)
+	releaseWriter := lockSiteVHostWrite(id)
+	defer releaseWriter()
+	ctx := context.Background()
+	site, err := database.WebsiteByID(ctx, database.GetDB(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取网站设置失败: %w", err)
+	}
+	if !sslAutoRenewalEligible(site) || !site.SSLEnabled || site.SSLCertPath == "" {
+		return "", nil
+	}
+	enabled, err := database.SiteSSLRenewalEnabled(id)
+	if err != nil {
+		return "", fmt.Errorf("读取续期设置失败: %w", err)
+	}
+	if !enabled {
+		return "", nil
+	}
+	expiry, err := websiteRenewalExpiry(site.SSLCertPath, site.Domain)
+	if err != nil {
+		return "", fmt.Errorf("证书异常: %w", err)
+	}
+	if expiry.After(threshold) {
+		return "", nil
+	}
+	locked, err := SiteMigrationLocked(ctx, id, site.Domain)
+	if err != nil {
+		return "", fmt.Errorf("检查搬家状态失败: %w", err)
+	}
+	if locked {
+		return "", errors.New("网站正在搬家")
+	}
+	if err := loadVHostSettings(site); err != nil {
+		return "", err
+	}
+	documentRoot, err := EnsureEffectiveDocumentRoot(site.WebRoot, site.SiteType, site.DocumentRootSubdir, site.SystemUser)
+	if err != nil {
+		return "", fmt.Errorf("准备验证目录失败: %w", err)
+	}
+	certDir := filepath.Join(config.AppConfig.Paths.Certificates, site.Domain)
+	stageDir := fmt.Sprintf("%s.pending-%d", certDir, time.Now().UnixNano())
+	if err := os.MkdirAll(stageDir, 0700); err != nil {
+		return "", fmt.Errorf("准备续期目录失败: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	if err := database.RecordSiteSSLRenewal(id, "started"); err != nil {
+		return "", fmt.Errorf("保存续期记录失败: %w", err)
+	}
+	newExpiry, err := issue(site.Domain, site.Aliases, documentRoot, stageDir)
+	var failureMessage string
+	if err != nil {
+		failureMessage = FriendlySSLError(err)
+	} else if err = publishSSLCertificate(site, certDir, stageDir, filepath.Join(certDir, "fullchain.pem"), filepath.Join(certDir, "privkey.pem"), newExpiry, "auto"); err != nil {
+		failureMessage = "SSL 续期发布失败"
+	}
+	if err != nil {
+		log.Printf("SSL续期失败 domain=%s: %v", site.Domain, err)
+		if historyErr := database.RecordSiteSSLRenewal(id, "failed"); historyErr != nil {
+			log.Printf("SSL renewal history: %v", historyErr)
+		}
+		if stateErr := persistSSLRenewalError(id, failureMessage); stateErr != nil {
+			return "", fmt.Errorf("%s，保存错误状态失败: %w", failureMessage, stateErr)
+		}
+		return "", errors.New(failureMessage)
+	}
+	if err := database.RecordSiteSSLRenewal(id, "success"); err != nil {
+		log.Printf("SSL renewal history: %v", err)
+	}
+	return site.Domain, nil
+}
+
 func sslAutoRenewalEligible(site *models.Website) bool {
-	return site != nil && site.Status != models.StatusPaused && site.SSLCertSource == "auto"
+	return site != nil && site.Status == models.StatusActive && site.SSLCertSource == "auto"
 }
 
 func persistSSLRenewalError(siteID int, message string) error {

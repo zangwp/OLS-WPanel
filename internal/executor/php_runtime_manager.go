@@ -278,24 +278,24 @@ func UpdateSiteLSPHPVersion(site *models.Website, version string) error {
 	if err != nil {
 		return err
 	}
+	return updateSiteLSPHPRuntime(site, runtime)
+}
+
+func updateSiteLSPHPRuntime(site *models.Website, runtime LSPHPRuntime) error {
+	site, release, err := lockSiteVHostSettings(site, "php_runtime")
+	if err != nil {
+		return err
+	}
+	defer release()
 	oldVersion, err := normalizeLSPHPVersion(site.PHPVersion)
 	if err != nil {
-		oldVersion = DefaultLSPHPVersion
+		return err
 	}
 	if runtime.Version == oldVersion {
 		return nil
 	}
 	if err := requireLSPHPRuntimeHealth(context.Background(), runtime); err != nil {
 		return err
-	}
-	if !TryAcquireSiteOpLock(site.ID, "php_runtime") {
-		return errors.New("site is busy")
-	}
-	defer ReleaseSiteOpLock(site.ID)
-	if locked, lockErr := SiteMigrationLocked(context.Background(), site.ID, site.Domain); lockErr != nil {
-		return lockErr
-	} else if locked {
-		return errors.New("site migration is active")
 	}
 
 	siteCopy := *site

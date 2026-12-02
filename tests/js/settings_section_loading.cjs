@@ -273,6 +273,24 @@ test('a definitive restore rejection clears only its own tracking and shows the 
     assert.deepEqual(notices, [{message:'Invalid backup', type:'error'}]);
 });
 
+test('restore preparation errors retain the server diagnosis without polling', async () => {
+    const {pages, context, storage} = setup('backups');
+    const page = pages[1], notices = [];
+    context.crypto = require('node:crypto').webcrypto;
+    context.confirmModal = async () => true;
+    context.showToast = (message, type) => notices.push({message, type});
+    context.api = async url => {
+        assert.equal(url, '/settings/db-backup/restore');
+        throw Object.assign(new Error('Cannot create safety backup: disk full'), {
+            applicationRejected: true, status: 500, code: 'panel_db_restore_not_started'
+        });
+    };
+    await page.doRestore('selected.db');
+    assert.equal(page.restoring, false);
+    assert.equal(storage.has('olsWPanelDBRestoreID'), false);
+    assert.deepEqual(notices, [{message:'Cannot create safety backup: disk full', type:'error'}]);
+});
+
 test('update confirmation prevents duplicate writes for both panel and system updates', async () => {
     for (const factory of ['versionCheck', 'systemUpdate']) {
         const {context} = setup();
@@ -298,6 +316,30 @@ test('accepted panel update plus unavailable status cannot invent completion', a
     assert.equal(page.updateStatus.completed, false);
     assert.equal(page.updateStatus.running, true);
     assert.notEqual(page.updateStatus.percent, 100);
+    page.destroy();
+});
+
+test('a release changing during confirmation requires explicit approval of the new tag', async () => {
+    const {context} = setup(), page = context.versionCheck(), dialog = deferred(), writes = [], toasts = [];
+    page.latestVersion = 'v2.2.10';
+    context.confirmModal = () => dialog.promise;
+    context.showToast = message => toasts.push(message);
+    context.api = async (url, options) => {
+        if (url === '/update/status') return {success:true,data:{running:false}};
+        if (url === '/update/check?fresh=1') return {success:true,data:{latest_version:'v2.2.11',has_update:true}};
+        assert.equal(url, '/update/do');
+        writes.push(options.body.target_version);
+        throw Object.assign(new Error('Review the new release'), {status:409,code:'panel_update_target_changed'});
+    };
+    const pending = page.doUpdate();
+    page.latestVersion = 'v2.2.11';
+    dialog.resolve(true);
+    await pending;
+    assert.deepEqual(writes, ['v2.2.10']);
+    assert.deepEqual(toasts, ['Review the new release']);
+    assert.equal(page.hasUpdate, true);
+    assert.equal(page.updating, false);
+    assert.equal(page.pollTimer, null);
     page.destroy();
 });
 

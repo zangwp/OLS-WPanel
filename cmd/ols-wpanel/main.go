@@ -169,6 +169,7 @@ func main() {
 	shortLivedDBUser := *vpsTool != "" || *recordFail2banIP != "" || *unbanFail2banIP != "" || *runScheduledCron > 0 ||
 		*resetAdmin || *refreshWhitelist || *unbanAll || *fileBackup != "" || *runAutoBackup
 	pendingMaintenancePlan := ""
+	restorePlan := ""
 	if shortLivedDBUser {
 		releaseDB, err := executor.AcquirePanelDBWriter(cfg)
 		if err != nil {
@@ -181,7 +182,8 @@ func main() {
 			pendingMaintenancePlan = executor.ResumePendingPanelUpdate(cfg, *configPath, Version)
 		}
 		if pendingMaintenancePlan == "" {
-			pendingMaintenancePlan = executor.PendingPanelDBRestorePath(cfg)
+			restorePlan = executor.PendingPanelDBRestorePath(cfg)
+			pendingMaintenancePlan = restorePlan
 		}
 	}
 	if *vpsTool != "" {
@@ -195,13 +197,26 @@ func main() {
 		return
 	}
 
+	failStartup := func(err error) {
+		if restorePlan == "" {
+			log.Fatal(err)
+		}
+		stopUnacceptedPanel(err)
+	}
+	if restorePlan != "" {
+		if _, err := executor.PanelDBRestoreDecision(cfg, restorePlan, false); err != nil {
+			failStartup(err)
+			return
+		}
+	}
 	if pendingMaintenancePlan != "" {
 		err = database.OpenVerificationDatabase(cfg.SQLite.Path)
 	} else {
 		err = database.Open(cfg.SQLite.Path)
 	}
 	if err != nil {
-		log.Fatalf("打开数据库失败: %v", err)
+		failStartup(fmt.Errorf("打开数据库失败: %w", err))
+		return
 	}
 	defer database.Close()
 
@@ -261,30 +276,35 @@ func main() {
 	}
 
 	if err := database.RunMigrations(); err != nil {
-		log.Fatalf("数据库迁移失败: %v", err)
+		failStartup(fmt.Errorf("数据库迁移失败: %w", err))
+		return
 	}
-	completeUpgrades := func() {
+	completeUpgrades := func() error {
 		executor.EnsureCacheHelperPlugin(web.PluginFS)
-		if err := database.RunUpgrades(); err != nil {
-			log.Fatalf("数据库升级失败: %v", err)
-		}
+		return database.RunUpgrades()
 	}
 	if pendingMaintenancePlan == "" {
-		completeUpgrades()
+		if err := completeUpgrades(); err != nil {
+			log.Fatalf("数据库升级失败: %v", err)
+		}
 	} else if err := database.PrepareUpgrades(); err != nil {
-		log.Fatalf("维护期间数据库升级失败: %v", err)
+		failStartup(fmt.Errorf("维护期间数据库升级失败: %w", err))
+		return
 	}
 	ready := make(chan struct{})
+	initialized := make(chan struct{})
 	r, closeAccountSecurity := router.SetupRouterForStartup(cfg, web.TemplatesFS, web.StaticFS, Version, *configPath, ready)
 	defer closeAccountSecurity()
 	port, useTLS := executor.PanelListenEndpoint(cfg)
 	if port == 0 {
-		log.Fatal("面板监听端口配置无效")
+		failStartup(errors.New("面板监听端口配置无效"))
+		return
 	}
-	server := newPanelHTTPServer(fmt.Sprintf(":%d", port), gatePanelStartupHTTP(ready, pendingMaintenancePlan != "", r))
+	server := newPanelHTTPServer(fmt.Sprintf(":%d", port), gatePanelStartupHTTP(ready, initialized, pendingMaintenancePlan != "", r))
 	if useTLS {
 		if err := executor.InitializePanelCertificate(cfg.Panel.TLSCertPath, cfg.Panel.TLSKeyPath); err != nil {
-			log.Fatalf("载入面板 TLS 证书失败: %v", err)
+			failStartup(fmt.Errorf("载入面板 TLS 证书失败: %w", err))
+			return
 		}
 		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: executor.GetPanelCertificate}
 	}
@@ -303,14 +323,45 @@ func main() {
 	defer stopSignals()
 	defer server.Close()
 
+	waitRestore := func(final bool) error {
+		return waitForPanelDecision(ctx, func() (bool, error) {
+			return executor.PanelDBRestoreDecision(cfg, restorePlan, final)
+		}, serverErr, time.Second)
+	}
 	if pendingMaintenancePlan != "" {
-		if err := waitForPanelAcceptance(ctx, pendingMaintenancePlan, serverErr, time.Second); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			log.Fatalf("面板验收期间服务退出: %v", err)
+		if restorePlan != "" {
+			err = waitRestore(false)
+		} else {
+			err = waitForPanelAcceptance(ctx, pendingMaintenancePlan, serverErr, time.Second)
 		}
-		completeUpgrades()
+		if err == nil {
+			err = completeUpgrades()
+		}
+		if err != nil {
+			_ = server.Close()
+			if !errors.Is(err, context.Canceled) {
+				failStartup(fmt.Errorf("面板启动验收失败: %w", err))
+			}
+			return
+		}
+	}
+	if err := seedAdminUser(cfg); err != nil {
+		if restorePlan != "" {
+			_ = server.Close()
+			failStartup(err)
+			return
+		}
+		log.Print(err)
+	}
+	close(initialized)
+	if restorePlan != "" {
+		if err := waitRestore(true); err != nil {
+			_ = server.Close()
+			if !errors.Is(err, context.Canceled) {
+				failStartup(fmt.Errorf("数据库恢复启动验收失败: %w", err))
+			}
+			return
+		}
 	}
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 	defer stopMaintenance()
@@ -331,8 +382,6 @@ func main() {
 	if err := aiDevelopmentService.RefreshEnabledHandoffs(context.Background()); err != nil {
 		log.Printf("AI 开发服务器交接文档刷新失败: %v", err)
 	}
-
-	seedAdminUser(cfg)
 
 	log.Println("数据库初始化完成")
 	if reconciled, err := executor.ReconcileInterruptedManualCronJobs(database.GetDB()); err != nil {
@@ -575,13 +624,34 @@ func handleFail2banCLI(cfg *config.Config, recordIP, unbanRecordIP, jail string,
 	}
 }
 
-func seedAdminUser(cfg *config.Config) {
+// A normal exit is restarted by existing Restart=always units. Ask systemd
+// to stop this service so that an interrupted restore stays offline.
+func stopUnacceptedPanel(cause error) {
+	log.Printf("数据库恢复验收终止，保留恢复计划和备份: %v", cause)
+	if os.Getenv("INVOCATION_ID") == "" {
+		return
+	}
+	stopped, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := exec.CommandContext(ctx, "systemctl", "--no-block", "stop", "ols-wpanel.service").Run()
+	cancel()
+	if err != nil {
+		log.Printf("请求停服失败，等待管理员停止进程: %v", err)
+		_ = database.Close()
+		<-stopped.Done()
+	}
+}
+
+func seedAdminUser(cfg *config.Config) error {
 	db := database.GetDB()
 
 	var count int
-	db.QueryRow("SELECT COUNT(*) FROM admin_users").Scan(&count)
+	if err := db.QueryRow("SELECT COUNT(*) FROM admin_users").Scan(&count); err != nil {
+		return fmt.Errorf("读取管理员账户失败: %w", err)
+	}
 	if count > 0 {
-		return
+		return nil
 	}
 
 	_, err := db.Exec(
@@ -589,10 +659,10 @@ func seedAdminUser(cfg *config.Config) {
 		cfg.Admin.Username, cfg.Admin.PasswordHash,
 	)
 	if err != nil {
-		log.Printf("创建管理员用户失败: %v", err)
-		return
+		return fmt.Errorf("创建管理员用户失败: %w", err)
 	}
 	log.Println("管理员用户已从 config.json 初始化")
+	return nil
 }
 
 func resetAllAdmin(cfg *config.Config, configPath string) {

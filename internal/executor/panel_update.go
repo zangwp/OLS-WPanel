@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 )
 
 const githubReleaseMetadataMaxBytes int64 = 1 << 20
+
+var errPanelReleaseNotFound = errors.New("GitHub API 返回 404")
 
 type GithubRelease struct {
 	TagName string `json:"tag_name"`
@@ -44,6 +47,9 @@ func FetchLatestPanelReleaseContext(ctx context.Context, proxy string) (*GithubR
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errPanelReleaseNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
 	}

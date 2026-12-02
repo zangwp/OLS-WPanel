@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -9,27 +8,19 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/models"
-	_ "modernc.org/sqlite"
 )
 
 func withDocumentRootStubs(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
+	openTestDB(t)
+	root := t.TempDir()
+	id := insertRegenTestWebsite(t, "example.com", filepath.Join(root, "site.conf"), "active")
+	if _, err := database.GetDB().Exec("UPDATE websites SET site_type='php',web_root=? WHERE id=?", root, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE websites (id INTEGER PRIMARY KEY, status TEXT NOT NULL, document_root_subdir TEXT NOT NULL, updated_at DATETIME);
-		CREATE TABLE website_ai_development_access (site_id INTEGER PRIMARY KEY);
-		CREATE TABLE site_migration_locks (domain TEXT NOT NULL, site_id INTEGER, migration_site_id TEXT NOT NULL, direction TEXT NOT NULL, status TEXT NOT NULL);
-		INSERT INTO websites(id,status,document_root_subdir) VALUES (1,'active','')`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	oldDB := database.DB
 	oldConfig := config.AppConfig
 	oldPersist, oldApply := persistDocumentRoot, applyDocumentRootOLSVHost
 	oldSetOwner := setEffectiveDocumentRootOwner
-	database.DB = db
 	config.AppConfig = &config.Config{
 		Panel: config.PanelConfig{BackupDir: t.TempDir()},
 		Paths: config.PathsConfig{OLSVHostsEnabled: t.TempDir(), LSPHPSocketDir: t.TempDir()},
@@ -39,8 +30,6 @@ func withDocumentRootStubs(t *testing.T) {
 		persistDocumentRoot, applyDocumentRootOLSVHost = oldPersist, oldApply
 		setEffectiveDocumentRootOwner = oldSetOwner
 		config.AppConfig = oldConfig
-		database.DB = oldDB
-		db.Close()
 	})
 }
 

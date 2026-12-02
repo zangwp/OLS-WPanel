@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import ssl
 import subprocess
@@ -135,11 +136,111 @@ def database_marker(path, value=None):
                    (MARKER, value))
 
 
+def request_restore(api, backup):
+    request_id = secrets.token_hex(16)
+    try:
+        api("/settings/db-backup/restore", {"filename": backup.name, "request_id": request_id})
+    except urllib.error.HTTPError as error:
+        if error.code < 500:
+            raise
+    except OSError:
+        pass  # systemd can stop the panel before the POST response arrives.
+    return request_id
+
+
 def replace_binary(source):
     temporary = BINARY.with_suffix(".lifecycle-stage")
     shutil.copyfile(source, temporary)
     temporary.chmod(0o755)
     temporary.replace(BINARY)
+
+
+def interrupt_authorized_restore(directory, config, tls, api, backup):
+    # Hold systemctl start after the real daemon opens /healthz. Acquire a
+    # SQLite writer so the restored daemon's admin seed waits while we pause
+    # the real transient worker, after it grants startup and before commit.
+    hold = directory / "hold-start"
+    hold.touch()
+    original_unit = UNIT.read_text()
+    UNIT.write_text(original_unit + f"ExecStartPost=/usr/bin/timeout 50 /bin/sh -c 'while test -e {hold}; do sleep 0.1; done'\n")
+    run("systemctl", "daemon-reload")
+    fixture = backup.with_name("panel_worker_interrupt.db")
+    shutil.copyfile(backup, fixture)
+    fixture.chmod(0o600)
+    with sqlite3.connect(fixture) as db:
+        db.execute("DELETE FROM admin_users")
+    live = directory / "panel.db"
+    database_marker(live, "before-worker-interrupt")
+    status_file = directory / "panel-db-restore-status.json"
+    worker = None
+    try:
+        request_id = request_restore(api, fixture)
+
+        def pending():
+            status = json.loads(status_file.read_text())
+            return status if status.get("request_id") == request_id and status.get("status") == "running" else None
+
+        current = wait_for("independent restore worker", pending)
+        plan_file = directory / ("panel-db-restore-" + current["id"] + ".json")
+        worker = "ols-wpanel-db-restore-" + current["id"] + ".service"
+
+        def candidate_in_start_post():
+            state = run("systemctl", "show", "ols-wpanel", "-p", "SubState", "--value", capture_output=True, text=True)
+            if state.stdout.strip() != "start-post":
+                return False
+            with urllib.request.urlopen(BASE_URL + "/healthz", context=tls, timeout=3) as response:
+                return json.load(response).get("ok")
+
+        wait_for("restored candidate serving maintenance health", candidate_in_start_post)
+        with sqlite3.connect(live, timeout=5) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            if lock.execute("SELECT COUNT(*) FROM admin_users").fetchone()[0] != 0:
+                raise RuntimeError("Interrupted restore did not load the empty-admin fixture")
+            worker_pid = int(run("systemctl", "show", worker, "-p", "MainPID", "--value", capture_output=True, text=True).stdout)
+            if worker_pid <= 1:
+                raise RuntimeError("Could not identify the restore worker")
+            hold.unlink()
+            wait_for("worker grants startup", lambda: json.loads(plan_file.read_text()).get("startup_authorized"), seconds=15)
+            os.kill(worker_pid, signal.SIGSTOP)
+
+        def initialized():
+            with urllib.request.urlopen(BASE_URL + "/readyz", context=tls, timeout=3) as response:
+                return json.load(response).get("ok")
+
+        wait_for("initialized candidate while worker has not committed", initialized)
+        try:
+            api("/auth/csrf-token")
+        except urllib.error.HTTPError as err:
+            if err.code != 503:
+                raise
+        else:
+            raise RuntimeError("Ordinary HTTP opened before the restore worker committed")
+        invocation = run("systemctl", "show", "ols-wpanel", "-p", "InvocationID", "--value", capture_output=True, text=True).stdout.strip()
+        os.kill(worker_pid, signal.SIGKILL)
+        wait_for("dead restore worker recorded", lambda: json.loads(status_file.read_text()).get("status") == "failed")
+        wait_for("unaccepted panel stopped", lambda: run("systemctl", "is-active", "ols-wpanel", capture_output=True, text=True,
+                                                        check=False).stdout.strip() == "inactive")
+        messages = run("journalctl", "_SYSTEMD_INVOCATION_ID=" + invocation, "--no-pager", "-o", "cat", capture_output=True, text=True).stdout
+        if "数据库恢复验收终止" not in messages or "任务队列初始化完成" in messages:
+            raise RuntimeError("Candidate ran background workers or did not shut down after worker loss")
+        plan = json.loads(plan_file.read_text())
+        if database_marker(plan["safe_backup"]) != "before-worker-interrupt" or database_marker(plan["backup_path"]) != "pre-update":
+            raise RuntimeError("Lost restore recovery copies after worker interruption")
+        blocked = run(BINARY, "--config", config, "--run-scheduled-cron", "999", capture_output=True, text=True, check=False)
+        if blocked.returncode == 0 or "面板数据库操作无法开始" not in blocked.stderr:
+            raise RuntimeError("CLI writer passed the interrupted restore plan")
+        # Simulate the documented manual acknowledgement after checking the
+        # restored DB and its safety copy; continue the remaining CI cases.
+        plan_file.rename(directory / "ci-reviewed-restore.json")
+        status_file.rename(directory / "ci-reviewed-status.json")
+    finally:
+        hold.unlink(missing_ok=True)
+        if worker:
+            run("systemctl", "kill", "--signal=SIGKILL", worker, check=False, capture_output=True)
+        UNIT.write_text(original_unit)
+        run("systemctl", "daemon-reload")
+    run("systemctl", "start", "ols-wpanel")
+    print("Verified interrupted real restore worker stops the candidate before background work", flush=True)
 
 
 def watchdog_transition(config, replacement, backup, name, database_backup=None):
@@ -211,14 +312,7 @@ def exercise(directory, candidate):
     print("Verified candidate start from v2.2.8 and authenticated login after acceptance", flush=True)
 
     database_marker(db_path, "before-restore")
-    request_id = secrets.token_hex(16)
-    try:
-        request("/settings/db-backup/restore", {"filename": backup.name, "request_id": request_id})
-    except urllib.error.HTTPError as error:
-        if error.code < 500:
-            raise
-    except OSError:
-        pass  # The worker can stop the service before the browser receives the POST reply.
+    request_id = request_restore(request, backup)
 
     status_path = directory / "panel-db-restore-status.json"
 
@@ -234,6 +328,38 @@ def exercise(directory, candidate):
     if status.get("request_id") != request_id or status.get("status") != "success" or database_marker(db_path) != "pre-update":
         raise RuntimeError("The restored database or authenticated restore result did not match")
     print("Verified real database restore, request status and login after systemd restart", flush=True)
+    interrupt_authorized_restore(directory, config, tls, restored, backup)
+    restored = wait_for("login after reviewed interrupted restore", lambda: login(tls, password))
+
+    # This backup passes maintenance health and fails only when normal startup
+    # processes its deferred host hook. Disable restarts on the disposable unit
+    # so the worker observes a definite process exit after that failure.
+    failing = backup.with_name("panel_deferred_failure.db")
+    shutil.copyfile(backup, failing)
+    failing.chmod(0o600)
+    with sqlite3.connect(failing) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pending_upgrade_hooks(version TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO pending_upgrade_hooks VALUES ('ci-unavailable-hook')")
+    UNIT.write_text(UNIT.read_text().replace("Restart=always", "Restart=no"))
+    run("systemctl", "daemon-reload")
+    database_marker(db_path, "before-failed-restore")
+    failed_id = request_restore(restored, failing)
+
+    def failed_restore():
+        status = json.loads(status_path.read_text())
+        if status.get("request_id") != failed_id or status.get("status") == "running":
+            return None
+        if status.get("status") != "failed":
+            raise RuntimeError("The worker accepted the backup before normal startup completed")
+        return status
+
+    failed = wait_for("deferred startup error and retained recovery evidence", failed_restore, seconds=90)
+    plan = json.loads((directory / ("panel-db-restore-" + failed["id"] + ".json")).read_text())
+    if (not plan.get("verify_startup") or database_marker(db_path) != "pre-update" or
+            database_marker(plan["safe_backup"]) != "before-failed-restore" or
+            run("systemctl", "is-active", "--quiet", "ols-wpanel", check=False).returncode == 0):
+        raise RuntimeError("Late startup failure did not preserve a stopped panel and its safety backup")
+    print("Verified a deferred startup failure does not publish a successful restore", flush=True)
 
 
 def main():

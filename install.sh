@@ -1426,6 +1426,14 @@ if directory.exists():
     for entry in os.listdir(directory):
         if re.fullmatch(r"panel-db-restore-[0-9]+\.json", entry):
             sys.exit("repair: database restore pending")
+    status_path = directory / "panel-db-restore-status.json"
+    if os.path.lexists(status_path):
+        if status_path.is_symlink() or not status_path.is_file():
+            sys.exit("repair: invalid database restore status file")
+        with status_path.open() as stream:
+            status = json.load(stream)
+        if status.get("status") == "running" or status.get("requires_recovery"):
+            sys.exit("repair: database restore awaiting recovery")
 ' <<< "$repair_check"
 }
 

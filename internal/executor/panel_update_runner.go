@@ -67,12 +67,14 @@ type PanelUpdateStatus struct {
 }
 
 type PanelUpdateOptions struct {
-	Trigger        string
-	CurrentVersion string
-	Proxy          string
-	ConfigPath     string
-	Config         *config.Config
-	UseWatchdog    bool
+	Trigger         string
+	CurrentVersion  string
+	ExpectedVersion string // Stable tag explicitly confirmed for a manual update.
+	Proxy           string
+	ConfigPath      string
+	Config          *config.Config
+	UseWatchdog     bool
+	approvedRelease *GithubRelease // Exact metadata checked by the automatic update policy.
 }
 
 type rollbackPlan struct {
@@ -100,6 +102,7 @@ type autoUpdateSettings struct {
 	ReleaseDelay             time.Duration
 	SignatureTimeout         time.Duration
 	LastTargetVersion        string
+	TargetFirstSeenAt        time.Time
 	LastAttemptAt            time.Time
 	LastCheckAt              time.Time
 	LastStatus               string
@@ -120,6 +123,9 @@ var (
 )
 
 func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
+	if opts.Trigger != "auto" && !isCanonicalStableTag(opts.ExpectedVersion) {
+		return nil, ErrPanelUpdateConfirmationRequired
+	}
 	if runtime.GOOS != "linux" {
 		return nil, fmt.Errorf("仅支持 Linux 服务器更新")
 	}
@@ -167,12 +173,19 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 	if trigger == "" {
 		trigger = "manual"
 	}
-	recordPanelUpdateStage(trigger, "", "fetch_release", "running", "正在获取版本信息")
-	setPanelUpdateStep("fetch_release", "正在获取版本信息...", 5)
-
-	latest, err := FetchLatestPanelRelease(opts.Proxy)
-	if err != nil {
-		return nil, panelUpdateFail(trigger, "", "fetch_release", "获取版本信息失败: "+err.Error())
+	latest := opts.approvedRelease
+	if trigger != "auto" {
+		recordPanelUpdateStage(trigger, "", "fetch_release", "running", "正在获取版本信息")
+		setPanelUpdateStep("fetch_release", "正在获取版本信息...", 5)
+		latest, err = FetchLatestPanelRelease(opts.Proxy)
+		if err != nil && !errors.Is(err, errPanelReleaseNotFound) {
+			return nil, panelUpdateFail(trigger, "", "fetch_release", "获取版本信息失败: "+err.Error())
+		}
+		if errors.Is(err, errPanelReleaseNotFound) || (latest != nil && latest.TagName != opts.ExpectedVersion) {
+			setPanelUpdateFailed(ErrPanelUpdateTargetChanged.Error())
+			recordPanelUpdateStage(trigger, opts.ExpectedVersion, "compare_version", "skipped", ErrPanelUpdateTargetChanged.Error())
+			return nil, ErrPanelUpdateTargetChanged
+		}
 	}
 	if latest == nil || latest.TagName == "" {
 		return nil, panelUpdateFail(trigger, "", "fetch_release", "获取版本信息失败: release 为空")
@@ -324,8 +337,10 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		plan = validatedPlan
 	}
 
-	setPanelUpdateStep("replace_binary", "正在替换面板文件...", 92)
-	if err := replaceInstalledPanelBinary(newBinary); err != nil {
+	if err := installApprovedPanelBinary(opts, latest.TagName, newBinary, replaceInstalledPanelBinary); err != nil {
+		if errors.Is(err, errAutoUpdateDeferred) {
+			return nil, err
+		}
 		if panelFileReplacementCommitted(err) {
 			preservePlan, recoveryErr := recoverBinaryAfterCommittedReplaceFailure(backupPath, err, replaceInstalledPanelBinary)
 			watchdogPlanPreserve = preservePlan
@@ -366,7 +381,21 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 	return latest, nil
 }
 
-var errWaitingSignature = fmt.Errorf("waiting_signature")
+var (
+	errWaitingSignature                = errors.New("waiting_signature")
+	errAutoUpdateDeferred              = errors.New("automatic update deferred by current policy")
+	ErrPanelUpdateConfirmationRequired = errors.New("请刷新版本信息并确认要安装的版本")
+	ErrPanelUpdateTargetChanged        = errors.New("可用版本已变化，请核对新版本后再次确认")
+)
+
+func installApprovedPanelBinary(opts PanelUpdateOptions, target, candidatePath string, replace func(string) error) error {
+	if opts.Trigger == "auto" && !allowAutoUpdateRelease(readAutoUpdateSettings(), opts.CurrentVersion, target) {
+		resetPanelUpdateStatus()
+		return errAutoUpdateDeferred
+	}
+	setPanelUpdateStep("replace_binary", "正在替换面板文件...", 92)
+	return replace(candidatePath)
+}
 
 func SnapshotPanelUpdateStatus() PanelUpdateStatus {
 	panelUpdateStatusMu.Lock()
@@ -1158,10 +1187,17 @@ func recordPanelUpdateStage(trigger, targetVersion, stage, status, message strin
 	}
 	recordOperationLog("panel_"+trigger+"_update", target, status, stage+": "+message)
 	if trigger == "auto" {
-		// A busy scheduler tick is not an update attempt. Preserve the release
-		// maturity timestamp and retry on the next scheduler tick.
+		// Keep the target row's timestamp at first observation, including
+		// across repeated signature polls and daemon restarts.
 		if stage != "busy" {
-			setSecuritySetting("panel_auto_update_last_target_version", targetVersion)
+			if db := database.GetDB(); db != nil && targetVersion != "" {
+				if _, err := db.Exec(`INSERT INTO security_settings(skey,svalue,updated_at)
+					VALUES ('panel_auto_update_last_target_version',?,CURRENT_TIMESTAMP)
+					ON CONFLICT(skey) DO UPDATE SET svalue=excluded.svalue, updated_at=excluded.updated_at
+					WHERE security_settings.svalue <> excluded.svalue`, targetVersion); err != nil {
+					log.Printf("保存自动更新目标版本失败: %v", err)
+				}
+			}
 			setSecuritySetting("panel_auto_update_last_attempt_at", time.Now().Format(time.RFC3339))
 		} else {
 			setSecuritySetting("panel_auto_update_last_check_at", "")
@@ -1191,19 +1227,19 @@ func runPanelAutoUpdateCheck(currentVersion, configPath string, cfg *config.Conf
 		return
 	}
 	setSecuritySetting("panel_auto_update_last_check_at", time.Now().Format(time.RFC3339))
-	latest, err := FetchLatestPanelRelease(readSecuritySetting("github_proxy"))
-	if err != nil || latest == nil || latest.TagName == "" || CompareVersions(latest.TagName, currentVersion) <= 0 {
+	proxy := readSecuritySetting("github_proxy")
+	latest, err := FetchLatestPanelRelease(proxy)
+	if errors.Is(err, errPanelReleaseNotFound) || (latest != nil && isCanonicalStableTag(latest.TagName) && CompareVersions(latest.TagName, currentVersion) <= 0) {
+		if settings.LastTargetVersion != "" && (settings.LastStatus == "waiting" || settings.LastStage == "waiting_signature" || CompareVersions(settings.LastTargetVersion, currentVersion) > 0) {
+			clearAutoUpdateCandidate()
+		}
 		return
 	}
-	if !IsStableVersion(latest.TagName) {
+	if err != nil || latest == nil || !isCanonicalStableTag(latest.TagName) {
 		return
 	}
-	if settings.Mode != "all_stable" && !IsPatchBump(currentVersion, latest.TagName) {
-		recordPanelUpdateStage("auto", latest.TagName, "version_policy", "skipped", "当前策略仅允许 patch 自动更新")
-		return
-	}
-	if wait, ok := shouldWaitForReleaseDelay(settings, latest.TagName); ok {
-		recordPanelUpdateStage("auto", latest.TagName, "waiting_release_delay", "waiting", "等待发布成熟期: "+wait.String())
+	settings = readAutoUpdateSettings()
+	if !allowAutoUpdateRelease(settings, currentVersion, latest.TagName) {
 		return
 	}
 	assetName, assetErr := panelReleaseAssetName(runtime.GOOS, runtime.GOARCH)
@@ -1217,12 +1253,13 @@ func runPanelAutoUpdateCheck(currentVersion, configPath string, cfg *config.Conf
 		return
 	}
 	_, err = ExecutePanelUpdate(PanelUpdateOptions{
-		Trigger:        "auto",
-		CurrentVersion: currentVersion,
-		Proxy:          readSecuritySetting("github_proxy"),
-		ConfigPath:     configPath,
-		Config:         cfg,
-		UseWatchdog:    true,
+		Trigger:         "auto",
+		CurrentVersion:  currentVersion,
+		Proxy:           proxy,
+		approvedRelease: latest,
+		ConfigPath:      configPath,
+		Config:          cfg,
+		UseWatchdog:     true,
 	})
 	if errors.Is(err, ErrPanelOperationsBusy) || errors.Is(err, ErrPanelOperationsClosed) {
 		recordPanelUpdateStage("auto", latest.TagName, "busy", "skipped", err.Error())
@@ -1231,61 +1268,100 @@ func runPanelAutoUpdateCheck(currentVersion, configPath string, cfg *config.Conf
 		setSecuritySetting("panel_auto_update_last_check_at", "")
 		return
 	}
-	if err != nil && err != errWaitingSignature {
+	if err != nil && err != errWaitingSignature && err != errAutoUpdateDeferred {
 		sendPanelUpdateMail(false, latest.TagName, readSecuritySetting("panel_auto_update_last_stage"), err.Error())
 	}
 }
 
-func readAutoUpdateSettings() autoUpdateSettings {
-	enabledValue, err := readRequiredSecuritySetting("panel_auto_update_enabled")
-	valid := err == nil && (enabledValue == "true" || enabledValue == "false")
-	mode, err := readRequiredSecuritySetting("panel_auto_update_mode")
-	valid = valid && err == nil && (mode == "patch_only" || mode == "all_stable")
-	window, err := readRequiredSecuritySetting("panel_auto_update_window")
-	valid = valid && err == nil
-	delay, err := readRequiredSettingMinutes("panel_auto_update_release_delay_minutes", 1, 1440)
-	valid = valid && err == nil
-	signatureTimeout, err := readRequiredSettingMinutes("panel_auto_update_signature_timeout_minutes", 5, 1440)
-	valid = valid && err == nil
-	return autoUpdateSettings{
-		Valid:                    valid && validAutoUpdateWindow(window),
-		Enabled:                  enabledValue == "true",
-		Mode:                     mode,
-		Window:                   window,
-		ReleaseDelay:             delay,
-		SignatureTimeout:         signatureTimeout,
-		LastTargetVersion:        readSecuritySetting("panel_auto_update_last_target_version"),
-		LastCheckAt:              parseSettingTime("panel_auto_update_last_check_at"),
-		LastAttemptAt:            parseSettingTime("panel_auto_update_last_attempt_at"),
-		LastStatus:               readSecuritySetting("panel_auto_update_last_status"),
-		LastStage:                readSecuritySetting("panel_auto_update_last_stage"),
-		LastSignatureWaitVersion: readSecuritySetting("panel_auto_update_signature_wait_version"),
-		LastSignatureWaitAt:      parseSettingTime("panel_auto_update_signature_wait_at"),
+func allowAutoUpdateRelease(settings autoUpdateSettings, currentVersion, target string) bool {
+	switch {
+	case !settings.Valid || !settings.Enabled:
+		recordPanelUpdateStage("auto", target, "policy_changed", "skipped", "自动更新已关闭或配置无效")
+	case !withinAutoUpdateWindow(settings.Window, time.Now()):
+		recordPanelUpdateStage("auto", target, "outside_window", "waiting", "等待下一个自动更新窗口")
+	case settings.Mode != "all_stable" && !IsPatchBump(currentVersion, target):
+		recordPanelUpdateStage("auto", target, "version_policy", "skipped", "当前策略仅允许 patch 自动更新")
+	default:
+		if wait, ok := shouldWaitForReleaseDelay(settings, target); ok {
+			recordPanelUpdateStage("auto", target, "waiting_release_delay", "waiting", "等待发布成熟期: "+wait.String())
+			return false
+		}
+		return true
 	}
+	return false
 }
 
-func readRequiredSettingMinutes(key string, min, max int) (time.Duration, error) {
-	raw, err := readRequiredSecuritySetting(key)
-	if err != nil {
-		return 0, err
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value < min || value > max {
-		return 0, fmt.Errorf("invalid minute setting %s", key)
-	}
-	return time.Duration(value) * time.Minute, nil
-}
-
-func readRequiredSecuritySetting(key string) (string, error) {
+func clearAutoUpdateCandidate() {
 	db := database.GetDB()
 	if db == nil {
-		return "", errors.New("database unavailable")
+		return
 	}
-	var value string
-	if err := db.QueryRow("SELECT svalue FROM security_settings WHERE skey = ?", key).Scan(&value); err != nil {
-		return "", err
+	// Clear both clocks and the waiting state together, including on restart.
+	_, err := db.Exec(`UPDATE security_settings SET svalue = CASE skey
+		WHEN 'panel_auto_update_last_status' THEN 'skipped'
+		WHEN 'panel_auto_update_last_stage' THEN 'no_update'
+		WHEN 'panel_auto_update_last_error' THEN '当前没有可用更新，已结束等待'
+		ELSE '' END, updated_at=CURRENT_TIMESTAMP WHERE skey IN (
+		'panel_auto_update_last_target_version','panel_auto_update_signature_wait_version',
+		'panel_auto_update_signature_wait_at','panel_auto_update_last_status',
+		'panel_auto_update_last_stage','panel_auto_update_last_error')`)
+	if err != nil {
+		log.Printf("清除自动更新等待状态失败: %v", err)
+		return
 	}
-	return value, nil
+	recordOperationLog("panel_auto_update", "", "skipped", "no_update: 当前没有可用更新，已结束等待")
+}
+
+func readAutoUpdateSettings() autoUpdateSettings {
+	db := database.GetDB()
+	if db == nil {
+		return autoUpdateSettings{}
+	}
+	// One SQLite snapshot keeps a concurrent administrator save from mixing two policies.
+	rows, err := db.Query("SELECT skey, svalue, updated_at FROM security_settings WHERE skey GLOB 'panel_auto_update_*'")
+	if err != nil {
+		return autoUpdateSettings{}
+	}
+	defer rows.Close()
+	values := make(map[string]string)
+	var firstSeen time.Time
+	for rows.Next() {
+		var key, value string
+		var updated time.Time
+		if err := rows.Scan(&key, &value, &updated); err != nil {
+			return autoUpdateSettings{}
+		}
+		key = strings.TrimPrefix(key, "panel_auto_update_")
+		values[key] = value
+		if key == "last_target_version" && value != "" {
+			firstSeen = updated
+		}
+	}
+	enabled, mode, window := values["enabled"], values["mode"], values["window"]
+	delay, delayErr := strconv.Atoi(values["release_delay_minutes"])
+	timeout, timeoutErr := strconv.Atoi(values["signature_timeout_minutes"])
+	parseTime := func(key string) time.Time {
+		t, _ := time.Parse(time.RFC3339, values[key])
+		return t
+	}
+	return autoUpdateSettings{
+		Valid: rows.Err() == nil && (enabled == "true" || enabled == "false") &&
+			(mode == "patch_only" || mode == "all_stable") && validAutoUpdateWindow(window) &&
+			delayErr == nil && delay >= 1 && delay <= 1440 && timeoutErr == nil && timeout >= 5 && timeout <= 1440,
+		Enabled:                  enabled == "true",
+		Mode:                     mode,
+		Window:                   window,
+		ReleaseDelay:             time.Duration(delay) * time.Minute,
+		SignatureTimeout:         time.Duration(timeout) * time.Minute,
+		LastTargetVersion:        values["last_target_version"],
+		TargetFirstSeenAt:        firstSeen,
+		LastCheckAt:              parseTime("last_check_at"),
+		LastAttemptAt:            parseTime("last_attempt_at"),
+		LastStatus:               values["last_status"],
+		LastStage:                values["last_stage"],
+		LastSignatureWaitVersion: values["signature_wait_version"],
+		LastSignatureWaitAt:      parseTime("signature_wait_at"),
+	}
 }
 
 func validAutoUpdateWindow(window string) bool {
@@ -1299,7 +1375,7 @@ func validAutoUpdateWindow(window string) bool {
 }
 
 func shouldFetchForAutoUpdate(settings autoUpdateSettings, now time.Time) bool {
-	if isWaitingForSignature(settings, now) {
+	if settings.LastStatus == "waiting" && (settings.LastStage == "waiting_signature" || settings.LastStage == "outside_window") {
 		return true
 	}
 	if isReleaseDelayReady(settings, now) {
@@ -1308,48 +1384,30 @@ func shouldFetchForAutoUpdate(settings autoUpdateSettings, now time.Time) bool {
 	return settings.LastCheckAt.IsZero() || now.Sub(settings.LastCheckAt) >= autoUpdateFetchInterval
 }
 
-func isWaitingForSignature(settings autoUpdateSettings, now time.Time) bool {
-	return settings.LastStatus == "waiting" &&
-		settings.LastSignatureWaitVersion != "" &&
-		!settings.LastSignatureWaitAt.IsZero() &&
-		now.Sub(settings.LastSignatureWaitAt) <= settings.SignatureTimeout
-}
-
 func isReleaseDelayReady(settings autoUpdateSettings, now time.Time) bool {
 	return settings.LastStatus == "waiting" &&
 		settings.LastStage == "waiting_release_delay" &&
 		settings.LastTargetVersion != "" &&
-		!settings.LastAttemptAt.IsZero() &&
-		now.Sub(settings.LastAttemptAt) >= settings.ReleaseDelay
-}
-
-func parseSettingTime(key string) time.Time {
-	v := readSecuritySetting(key)
-	if v == "" {
-		return time.Time{}
-	}
-	t, _ := time.Parse(time.RFC3339, v)
-	return t
+		!settings.TargetFirstSeenAt.IsZero() &&
+		now.Sub(settings.TargetFirstSeenAt) >= settings.ReleaseDelay
 }
 
 func shouldWaitForReleaseDelay(settings autoUpdateSettings, version string) (time.Duration, bool) {
-	if settings.LastTargetVersion != version || settings.LastAttemptAt.IsZero() {
-		setSecuritySetting("panel_auto_update_last_target_version", version)
-		setSecuritySetting("panel_auto_update_last_attempt_at", time.Now().Format(time.RFC3339))
+	if settings.LastTargetVersion != version || settings.TargetFirstSeenAt.IsZero() {
 		return settings.ReleaseDelay, true
 	}
-	remaining := settings.ReleaseDelay - time.Since(settings.LastAttemptAt)
+	remaining := settings.ReleaseDelay - time.Since(settings.TargetFirstSeenAt)
 	return remaining, remaining > 0
 }
 
 func handleWaitingSignature(settings autoUpdateSettings, version, assetName string) {
 	waitAt := settings.LastSignatureWaitAt
-	if settings.LastSignatureWaitVersion != version || waitAt.IsZero() {
+	if settings.LastSignatureWaitVersion != version || waitAt.IsZero() || waitAt.Before(settings.TargetFirstSeenAt) {
 		waitAt = time.Now()
 		setSecuritySetting("panel_auto_update_signature_wait_version", version)
 		setSecuritySetting("panel_auto_update_signature_wait_at", waitAt.Format(time.RFC3339))
 	}
-	if time.Since(waitAt) > settings.SignatureTimeout {
+	if time.Since(waitAt) >= settings.SignatureTimeout {
 		msg := "等待签名文件超时，未找到 " + assetName + ".sha256.sig"
 		recordPanelUpdateStage("auto", version, "waiting_signature", "failed", msg)
 		sendPanelUpdateMail(false, version, "waiting_signature", msg)

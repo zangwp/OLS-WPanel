@@ -36,13 +36,11 @@ func executeSetAccessLogMode(task *Task) TaskResult {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
 
-	site := payload.Site
-	if site == nil {
-		return TaskResult{Success: false, Message: "网站不存在"}
+	site, release, err := lockSiteVHostSettings(payload.Site, "access_log_mode")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
-	}
+	defer release()
 	cfg := config.AppConfig
 
 	engine := NewTemplateEngine(cfg.Panel.BackupDir)
@@ -123,23 +121,19 @@ func executeSetCDNRealIP(task *Task) TaskResult {
 }
 
 func executeSetCDNRealIPLocked(payload *SetCDNRealIPPayload, applyFail2ban func() error) TaskResult {
-	site := payload.Site
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
-	}
-	// The queued payload can predate another completed settings operation.
-	// Read the rollback snapshot only after acquiring both settings locks.
-	var oldEnabled bool
-	if err := database.GetDB().QueryRow(`SELECT cdn_realip_enabled FROM websites WHERE id=?`, site.ID).Scan(&oldEnabled); err != nil {
-		return taskFailure("读取网站 CDN 真实 IP 设置失败", err)
-	}
-	oldGroups, err := GetWebsiteCDNRealIPGroups(site.ID)
+	site, release, err := lockSiteVHostSettings(payload.Site, "cdn_realip")
 	if err != nil {
-		return taskFailure("读取网站 CDN 配置组失败", err)
+		return TaskResult{Message: err.Error()}
 	}
-	currentSite := *site
-	currentSite.CDNRealIPEnabled, currentSite.CDNRealIPGroups = oldEnabled, oldGroups
-	site = &currentSite
+	defer release()
+	oldEnabled := site.CDNRealIPEnabled
+	// Disabled sites may retain bindings that rollback must also preserve.
+	if !oldEnabled {
+		site.CDNRealIPGroups, err = GetWebsiteCDNRealIPGroups(site.ID)
+		if err != nil {
+			return taskFailure("读取网站 CDN 配置组失败", err)
+		}
+	}
 
 	var groups []models.CDNRealIPGroup
 	if payload.Enabled {
@@ -247,14 +241,11 @@ func executeSetDocumentRoot(task *Task) TaskResult {
 	} else if blocked {
 		return TaskResult{Success: false, Message: "该网站已开启 AI 开发访问，请先关闭授权"}
 	}
-	if locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain); err != nil {
-		return TaskResult{Success: false, Message: "检查站点迁移锁失败"}
-	} else if locked {
-		return TaskResult{Success: false, Message: "网站正在迁移维护中"}
+	site, release, err := lockSiteVHostSettings(site, "document_root")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	if blocked := rejectPausedSiteConfiguration(site.ID); blocked != nil {
-		return *blocked
-	}
+	defer release()
 	if site.SiteType != "php" {
 		return TaskResult{Success: false, Message: "只有通用 PHP 网站支持修改 Web 入口目录"}
 	}

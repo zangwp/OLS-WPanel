@@ -23,10 +23,39 @@ func TestRunPanelDBRestorePlanStopsBeforeReplaceAndReportsSuccess(t *testing.T) 
 	writeTestFile(t, plan.DBPath+"-journal", "journal")
 
 	var commands []string
+	var probes []string
+	if err := writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "running", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := PanelDBRestoreDecision(cfg, plan.PlanPath, false); err != nil || ok {
+		t.Fatal("legacy workers must wait for their terminal result", err)
+	}
 	restorePanelDBRestoreHooks(t, func(name string, args ...string) error {
 		commands = append(commands, name+" "+args[0]+" "+args[1])
 		return nil
-	}, func(string, time.Duration) error { return nil })
+	}, func(url string, _ time.Duration) error {
+		probes = append(probes, url)
+		if ok, err := PanelDBRestoreDecision(cfg, plan.PlanPath, true); ok || err != nil {
+			t.Fatal("restore was recorded as accepted before normal startup verification")
+		}
+		if release, err := AcquirePanelDBWriter(cfg); !errors.Is(err, errPanelDatabaseBusy) {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("CLI writer admitted during %s: %v", url, err)
+		}
+		if _, err := os.Stat(plan.PlanPath); err != nil {
+			t.Fatal("restore plan was lost during verification", err)
+		}
+		if _, err := os.Stat(plan.SafeBackup); err != nil {
+			t.Fatal("safety backup was lost during verification", err)
+		}
+		authorized, err := PanelDBRestoreDecision(cfg, plan.PlanPath, false)
+		if err != nil || authorized != (url != plan.HealthURL) {
+			t.Fatalf("unexpected startup gate at %s: %v", url, err)
+		}
+		return nil
+	})
 	if err := RunPanelDBRestorePlan(cfg, plan.PlanPath); err != nil {
 		t.Fatal(err)
 	}
@@ -45,8 +74,141 @@ func TestRunPanelDBRestorePlanStopsBeforeReplaceAndReportsSuccess(t *testing.T) 
 	if status := readTestRestoreStatus(t, plan.StatusPath); status.Status != "success" {
 		t.Fatalf("status = %#v", status)
 	}
+	if want := []string{plan.HealthURL, "http://127.0.0.1:8080/readyz"}; !reflect.DeepEqual(probes, want) {
+		t.Fatalf("health probes=%v, want %v", probes, want)
+	}
+	ok, err := PanelDBRestoreDecision(cfg, plan.PlanPath, true)
+	other, _ := PanelDBRestoreDecision(cfg, plan.PlanPath+"-other", true)
+	if err != nil || !ok || other {
+		t.Fatal("final acceptance must match the exact restore")
+	}
 	if _, err := os.Stat(plan.PlanPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("completed restore kept a pending plan: %v", err)
+	}
+	release, err := AcquirePanelDBWriter(cfg)
+	if err != nil {
+		t.Fatalf("completed restore kept the CLI writer locked: %v", err)
+	}
+	release()
+}
+
+func TestPanelDBRestoreLostStatusKeepsNewDaemonAndWritersGated(t *testing.T) {
+	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "current", "selected", "safe")
+	plan.VerifyStartup = true
+	writeTestRestorePlan(t, plan)
+	for _, status := range []string{"", "{", `{"id":"789","status":"success"}`} {
+		if status != "" {
+			writeTestFile(t, plan.StatusPath, status)
+		}
+		initial, err := PanelDBRestoreDecision(cfg, plan.PlanPath, false)
+		final, finalErr := PanelDBRestoreDecision(cfg, plan.PlanPath, true)
+		if PendingPanelDBRestorePath(cfg) != plan.PlanPath || initial || final || err == nil || finalErr == nil {
+			t.Fatal("unreadable restore status released startup")
+		}
+		if release, err := AcquirePanelDBWriter(cfg); err == nil {
+			release()
+			t.Fatal("unreadable restore status admitted CLI writer")
+		}
+	}
+}
+
+func TestPanelDBRestoreInterruptedAfterAuthorizationStopsBothPhases(t *testing.T) {
+	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "selected", "selected", "safe")
+	plan.VerifyStartup, plan.StartupAuthorized = true, true
+	writeTestRestorePlan(t, plan)
+	if err := writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "running", UpdatedAt: time.Now().Add(-time.Minute).Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	original := panelDBRestoreUnitInactive
+	defer func() { panelDBRestoreUnitInactive = original }()
+	panelDBRestoreUnitInactive = func(unit string) bool { return unit == "ols-wpanel-db-restore-"+plan.ID+".service" }
+	for _, final := range []bool{true, false} {
+		if accepted, err := PanelDBRestoreDecision(cfg, plan.PlanPath, final); accepted || err == nil {
+			t.Fatal("dead restore worker left the daemon waiting or running", final, err)
+		}
+	}
+	if ReadPanelDBRestoreStatus(cfg).Status != "failed" || PendingPanelDBRestorePath(cfg) != plan.PlanPath ||
+		readTestDBMarker(t, plan.SafeBackup) != "safe" || readTestDBMarker(t, plan.DBPath) != "selected" {
+		t.Fatal("worker interruption did not preserve the failed plan and recovery evidence")
+	}
+	if err := os.Remove(plan.PlanPath); err != nil {
+		t.Fatal(err)
+	}
+	if PendingPanelDBRestorePath(cfg) != plan.PlanPath {
+		t.Fatal("lost plan reopened a restore still awaiting operator recovery")
+	}
+}
+
+func TestPanelDBRestoreWaitsForCommittedResult(t *testing.T) {
+	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "selected", "selected", "safe")
+	writeTestRestorePlan(t, plan)
+	if err := writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	original := panelDBRestoreUnitInactive
+	defer func() { panelDBRestoreUnitInactive = original }()
+	for _, inactive := range []bool{false, true} {
+		panelDBRestoreUnitInactive = func(string) bool { return inactive }
+		accepted, err := PanelDBRestoreDecision(cfg, plan.PlanPath, true)
+		if accepted || (err != nil) != inactive || PendingPanelDBRestorePath(cfg) != plan.PlanPath {
+			t.Fatal("an uncommitted result released the daemon", inactive, err)
+		}
+	}
+}
+
+func TestPanelDBRestoreKeepsEvidenceIfResultCannotBePublished(t *testing.T) {
+	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "current", "selected", "safe")
+	writeTestRestorePlan(t, plan)
+	var commands []string
+	restorePanelDBRestoreHooks(t, func(_ string, args ...string) error {
+		commands = append(commands, args[0])
+		return nil
+	}, func(url string, _ time.Duration) error {
+		if url != plan.HealthURL {
+			if err := os.Mkdir(plan.StatusPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	if err := RunPanelDBRestorePlan(cfg, plan.PlanPath); err == nil {
+		t.Fatal("restore accepted a result that could not be written")
+	}
+	accepted, _ := PanelDBRestoreDecision(cfg, plan.PlanPath, true)
+	if !reflect.DeepEqual(commands, []string{"stop", "start", "stop"}) ||
+		PendingPanelDBRestorePath(cfg) != plan.PlanPath || accepted {
+		t.Fatal("failed result publication must keep the panel stopped and gated")
+	}
+	if readTestDBMarker(t, plan.SafeBackup) != "safe" || readTestDBMarker(t, plan.BackupPath) != "selected" {
+		t.Fatal("lost evidence after the result could not be written")
+	}
+}
+
+func TestPanelDBRestoreKeepsEvidenceIfDeferredStartupFails(t *testing.T) {
+	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "current", "selected", "safe")
+	writeTestRestorePlan(t, plan)
+	var commands []string
+	restorePanelDBRestoreHooks(t, func(_ string, args ...string) error {
+		commands = append(commands, args[0])
+		return nil
+	}, func(url string, _ time.Duration) error {
+		if url == plan.HealthURL {
+			return nil
+		}
+		return errors.New("deferred startup failed")
+	})
+	if err := RunPanelDBRestorePlan(cfg, plan.PlanPath); err == nil {
+		t.Fatal("restore reported success on maintenance health alone")
+	}
+	if !reflect.DeepEqual(commands, []string{"stop", "start", "stop"}) {
+		t.Fatalf("failed startup commands: %v", commands)
+	}
+	if readTestDBMarker(t, plan.DBPath) != "selected" || readTestDBMarker(t, plan.SafeBackup) != "safe" {
+		t.Fatal("post-hook failure must preserve the selected DB and original safety copy")
+	}
+	accepted, _ := PanelDBRestoreDecision(cfg, plan.PlanPath, true)
+	if readTestRestoreStatus(t, plan.StatusPath).Status != "failed" || PendingPanelDBRestorePath(cfg) != plan.PlanPath || accepted {
+		t.Fatal("failed recovery released the maintenance gate")
 	}
 }
 
@@ -97,7 +259,6 @@ func TestRunPanelDBRestorePlanReportsRollbackFailure(t *testing.T) {
 
 func TestPanelDBMaintenanceCoordinatesCLIAndRestoreWorker(t *testing.T) {
 	cfg, plan := panelDBRestoreTestPlan(t, t.TempDir(), "current", "selected", "safe")
-	writeTestRestorePlan(t, plan)
 	writer, err := AcquirePanelDBWriter(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +269,7 @@ func TestPanelDBMaintenanceCoordinatesCLIAndRestoreWorker(t *testing.T) {
 		t.Fatalf("concurrent CLI writer was blocked: %v", err)
 	}
 	secondWriter()
+	writeTestRestorePlan(t, plan)
 	restorePanelDBRestoreHooks(t, func(string, ...string) error {
 		t.Fatal("restore touched the service with a CLI writer still admitted")
 		return nil

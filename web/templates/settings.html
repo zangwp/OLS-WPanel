@@ -1160,27 +1160,37 @@ return false;
         async doUpdate() {
             if (this.updating || this.checking || this.confirming || this.disposed) return;
             this.confirming = true;
+            const confirmedVersion = this.latestVersion;
             let confirmed;
-            try { confirmed = await confirmModal(t('settings.confirm_update_version', { version: this.latestVersion })); }
+            try { confirmed = await confirmModal(t('settings.confirm_update_version', { version: confirmedVersion })); }
             finally { this.confirming = false; }
             if (!confirmed || this.disposed || this.updating) return;
             this.updating = true;
             this.updateError = "";
             this.updateStatus = { running: true, completed: false, stage: "fetch_release", message: t('settings.preparing_update'), percent: 5, download_percent: 0, downloaded_bytes: 0, total_bytes: 0, has_total: false, error: "" };
             this.lastServiceStatus = null;
-            this.expectedVersion = this.latestVersion;
+            this.expectedVersion = confirmedVersion;
             this.startStatusPolling();
             try {
-                const r = await api("/update/do", { method: "POST", silent:true, waitForPanelRestart:true });
+                const r = await api("/update/do", { method: "POST", body:{target_version:confirmedVersion}, silent:true, waitForPanelRestart:true });
                 if (this.disposed) return;
-                if (r.data?.target_version) this.expectedVersion = r.data.target_version;
                 this.updateStarting = false;
                 if (this.updating) {
                     showToast(r.data?.message || t('settings.update_started'), "success");
                     await this.fetchUpdateStatus();
                 }
             } catch(e) {
-                if (this.disposed || !this.updating) return;
+                if (this.disposed) return;
+                if (e.code === 'panel_update_target_changed') {
+                    this.finishPolling(e.message);
+                    this.hasUpdate = false;
+                    this.checking = true;
+                    await this.fetchVersion(true);
+                    this.checking = false;
+                    if (!this.disposed) showToast(e.message, "error");
+                    return;
+                }
+                if (!this.updating) return;
                 this.updateStarting = false;
                 const earlierRead = this.statusRequest;
                 if (e.status === 409) this.lastServiceStatus = null;
@@ -1263,7 +1273,7 @@ function dbBackup() {
                 const r = await api('/settings/db-backup/restore', { method: 'POST', body: { filename, request_id: requestID }, silent: true });
                 if (!this.disposed && r.data?.restore_id) showToast(r.data.message || t('settings.restoring'), 'success');
             } catch(e) {
-                if (e.applicationRejected && e.status >= 400 && e.status < 500 && e.status !== 409) {
+                if (e.applicationRejected && (e.code === 'panel_db_restore_not_started' || (e.status >= 400 && e.status < 500 && e.status !== 409))) {
                     this.clearTrackedRestore(tracking);
                     this.restoring = false;
                     if (!this.disposed) showToast(e.message, 'error');

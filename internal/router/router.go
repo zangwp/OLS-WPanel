@@ -2386,8 +2386,8 @@ func SetupRouterForStartup(cfg *config.Config, tmplFS embed.FS, staticFS embed.F
 	r.Use(middleware.CustomRecovery())
 	r.Use(middleware.SecurityHeaders())
 
-	// Register /healthz before ScanDefense so it does not block local health checks.
-	r.GET("/healthz", func(c *gin.Context) {
+	// The startup gate releases /readyz only after daemon initialization.
+	panelHealth := func(c *gin.Context) {
 		ip := net.ParseIP(c.ClientIP())
 		if ip == nil || !ip.IsLoopback() {
 			c.Status(http.StatusNotFound)
@@ -2411,7 +2411,9 @@ func SetupRouterForStartup(cfg *config.Config, tmplFS embed.FS, staticFS embed.F
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true, "version": version})
-	})
+	}
+	r.GET("/healthz", panelHealth)
+	r.GET("/readyz", panelHealth)
 
 	db := database.GetDB()
 	dbPath := cfg.SQLite.Path

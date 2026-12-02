@@ -897,15 +897,9 @@ func (h *SettingsHandler) CreateDBBackup(c *gin.Context) {
 	cfg := config.AppConfig
 	backupDir := filepath.Join(cfg.Panel.BackupDir, "panel-db")
 
-	path, err := database.BackupDatabase(backupDir)
+	_, err := database.BackupDatabase(backupDir)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("备份失败: "+err.Error()))
-		return
-	}
-
-	if verr := database.VerifyDBBackup(path); verr != nil {
-		os.Remove(path)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("备份校验失败: "+verr.Error()))
 		return
 	}
 
@@ -947,7 +941,11 @@ func (h *SettingsHandler) RestoreDBBackup(c *gin.Context) {
 		if errors.Is(err, executor.ErrInvalidPanelDBRestoreBackup) {
 			code = http.StatusBadRequest
 		}
-		c.JSON(code, models.ErrorResponse(err.Error()))
+		if errors.Is(err, executor.ErrPanelDBRestoreHandoffUnknown) {
+			c.JSON(code, models.ErrorResponse(err.Error()))
+			return
+		}
+		c.JSON(code, gin.H{"success": false, "message": err.Error(), "error_code": "panel_db_restore_not_started"})
 		return
 	}
 

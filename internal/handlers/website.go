@@ -28,17 +28,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// canonical column list shared by all website queries.
-const websiteCols = `id, name, domain, aliases, alias_redirect_mode, status, system_user, web_root, document_root_subdir, log_dir,
-	db_name, db_user, lsphp_socket_path, php_version, ols_vhost_config_path, site_type, ssl_enabled,
-	ssl_cert_path, ssl_key_path, ssl_expires_at, ssl_last_error, ssl_cert_source, ssl_export_enabled, template_version, access_log_mode,
-	litespeed_cache_enabled, litespeed_cache_ttl, litespeed_cache_key,
-	monitoring_enabled, monitoring_interval, disable_wp_updates, disable_file_editing,
-		xmlrpc_enabled, disable_application_passwords, wp_debug_enabled, wp_post_revisions, wp_memory_limit,
-		file_lock_enabled, file_lock_mode, file_lock_apply_status,
-		password_reset_mode,
-		log_retention_days, cdn_realip_enabled, lsphp_max_children, expires_at, created_at, updated_at`
-
 const fileLockBlockedMessage = "该站点已开启文件锁定，请先解除文件锁定后再执行此维护操作"
 
 var wpOptimizationSiteLocks sync.Map // siteID(int) -> *sync.Mutex
@@ -95,60 +84,6 @@ type siteLogFileInfo struct {
 	ModifiedAt time.Time `json:"modified_at"`
 	Current    bool      `json:"current"`
 	Compressed bool      `json:"compressed"`
-}
-
-// scanWebsite scans the canonical columns into a Website model.
-// scanner is either row.Scan (for QueryRow) or rows.Scan (for Rows).
-func scanWebsite(scanner func(dest ...interface{}) error) (*models.Website, error) {
-	var w models.Website
-	var aliases, status string
-	var sslEnabled, sslExportEnabled, lsCacheEnabled, monitoringEnabled int
-	var monitoringInterval int
-	var disableWPUpdates, disableFileEditing, xmlrpcEnabled, disableApplicationPasswords int
-	var wpDebugEnabled int
-	var wpPostRevisions int
-	var wpMemoryLimit string
-	var fileLockEnabled int
-	var passwordResetMode string
-	var logRetentionDays int
-	var cdnRealIPEnabled int
-
-	err := scanner(
-		&w.ID, &w.Name, &w.Domain, &aliases, &w.AliasRedirectMode, &status, &w.SystemUser,
-		&w.WebRoot, &w.DocumentRootSubdir, &w.LogDir, &w.DBName, &w.DBUser, &w.LSPHPSocketPath, &w.PHPVersion,
-		&w.OLSVHostConfigPath, &w.SiteType, &sslEnabled, &w.SSLCertPath, &w.SSLKeyPath,
-		&w.SSLExpiresAt, &w.SSLLastError, &w.SSLCertSource, &sslExportEnabled, &w.TemplateVersion, &w.AccessLogMode,
-		&lsCacheEnabled, &w.LSCacheTTL, &w.LSCacheKey,
-		&monitoringEnabled, &monitoringInterval, &disableWPUpdates, &disableFileEditing,
-		&xmlrpcEnabled, &disableApplicationPasswords, &wpDebugEnabled, &wpPostRevisions, &wpMemoryLimit,
-		&fileLockEnabled, &w.FileLockMode, &w.FileLockApplyStatus,
-		&passwordResetMode,
-		&logRetentionDays, &cdnRealIPEnabled, &w.LSPHPMaxChildren, &w.ExpiresAt,
-		&w.CreatedAt, &w.UpdatedAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	w.Aliases = aliases
-	w.Status = models.WebsiteStatus(status)
-	w.SSLEnabled = sslEnabled == 1
-	w.SSLExportEnabled = sslExportEnabled == 1
-	w.LSCacheEnabled = lsCacheEnabled == 1
-	w.MonitoringEnabled = monitoringEnabled == 1
-	w.MonitoringInterval = monitoringInterval
-	w.DisableWPUpdates = disableWPUpdates == 1
-	w.DisableFileEditing = disableFileEditing == 1
-	w.XMLRPCEnabled = xmlrpcEnabled == 1
-	w.DisableApplicationPasswords = disableApplicationPasswords == 1
-	w.WPDebugEnabled = wpDebugEnabled == 1
-	w.WPPostRevisions = wpPostRevisions
-	w.WPMemoryLimit = wpMemoryLimit
-	w.FileLockEnabled = fileLockEnabled == 1
-	w.PasswordResetMode = passwordResetMode
-	w.LogRetentionDays = logRetentionDays
-	w.CDNRealIPEnabled = cdnRealIPEnabled == 1
-	return &w, nil
 }
 
 type WebsiteHandler struct {
@@ -324,7 +259,7 @@ func (h *WebsiteHandler) SSLPreflight(c *gin.Context) {
 
 func (h *WebsiteHandler) List(c *gin.Context) {
 	db := database.GetDB()
-	rows, err := db.Query("SELECT " + websiteCols + " FROM websites ORDER BY created_at DESC")
+	rows, err := db.Query("SELECT " + database.WebsiteColumns + " FROM websites ORDER BY created_at DESC")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("查询失败"))
 		return
@@ -333,7 +268,7 @@ func (h *WebsiteHandler) List(c *gin.Context) {
 
 	var websites []models.Website
 	for rows.Next() {
-		w, err := scanWebsite(rows.Scan)
+		w, err := database.ScanWebsite(rows.Scan)
 		if err != nil {
 			continue
 		}
@@ -430,9 +365,7 @@ func (h *WebsiteHandler) Get(c *gin.Context) {
 		return
 	}
 
-	w, err := scanWebsite(database.GetDB().QueryRow(
-		"SELECT "+websiteCols+" FROM websites WHERE id = ?", id,
-	).Scan)
+	w, err := database.WebsiteByID(c.Request.Context(), database.GetDB(), id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("网站不存在"))
 		return
@@ -447,7 +380,11 @@ func (h *WebsiteHandler) Get(c *gin.Context) {
 			}
 		}
 	}
-	executor.LoadWebsiteCDNRealIPGroups(w)
+	w.CDNRealIPGroups, err = executor.GetWebsiteCDNRealIPGroups(id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取网站 CDN 配置组失败"))
+		return
+	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(w))
 }
@@ -912,12 +849,10 @@ func (h *WebsiteHandler) RemoveSSL(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("该网站未启用SSL"))
 		return
 	}
-	if !executor.TryAcquireSiteOpLock(site.ID, "remove_ssl") {
-		c.JSON(http.StatusConflict, models.ErrorResponse("该网站正在执行其它维护操作，请稍后重试"))
+	if executor.SiteOpLocked(site.ID) {
+		c.JSON(http.StatusConflict, models.ErrorResponse(executor.ErrVHostSiteBusy.Error()))
 		return
 	}
-	defer executor.ReleaseSiteOpLock(site.ID)
-
 	task, queued := enqueueTask(c, executor.TaskRemoveSSL, &executor.RemoveSSLPayload{Site: site})
 	if !queued {
 		return
@@ -925,6 +860,8 @@ func (h *WebsiteHandler) RemoveSSL(c *gin.Context) {
 	result := <-task.ResultCh
 	if result.Success {
 		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": result.Message}))
+	} else if result.Message == executor.ErrVHostSiteBusy.Error() {
+		c.JSON(http.StatusConflict, models.ErrorResponse(result.Message))
 	} else {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(result.Message))
 	}
@@ -1323,7 +1260,7 @@ func (h *WebsiteHandler) UpdateDomains(c *gin.Context) {
 			} else if updatedSite.SSLCertSource != "auto" {
 				response["ssl_warning"] = i18n.TE(c.Request, "website.domain_saved_manual_ssl")
 			} else {
-				sslTask, queued := enqueueTask(c, executor.TaskEnableSSL, &executor.EnableSSLPayload{Site: updatedSite, Mode: "auto"})
+				sslTask, queued := enqueueTask(c, executor.TaskEnableSSL, &executor.EnableSSLPayload{Site: site, Mode: "auto", Reissue: true})
 				if !queued {
 					return
 				}
@@ -2270,13 +2207,10 @@ func (h *WebsiteHandler) SetCDNRealIP(c *gin.Context) {
 }
 
 func getWebsiteByID(id int) *models.Website {
-	w, err := scanWebsite(database.GetDB().QueryRow(
-		"SELECT "+websiteCols+" FROM websites WHERE id = ?", id,
-	).Scan)
+	w, err := database.WebsiteByID(context.Background(), database.GetDB(), id)
 	if err != nil {
 		return nil
 	}
-	executor.LoadWebsiteCDNRealIPGroups(w)
 	return w
 }
 

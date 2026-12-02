@@ -3302,6 +3302,8 @@
     "update_status_timeout": "更新状态查询超时，请刷新页面确认面板状态。",
     "update_status_waiting": "暂时无法读取更新状态，正在重试。",
     "confirm_update_version": "确认更新到 {{version}}？更新期间面板将短暂不可用。",
+    "update_target_required": "请重新加载面板页面，再确认要安装的版本。",
+    "update_target_changed": "可用版本已变化，请核对新版本后再次确认。",
     "update_completed_restart": "面板正在重启并等待健康检查...",
     "update_started": "更新已启动",
     "backup_finished": "备份完成",

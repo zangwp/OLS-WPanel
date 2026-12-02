@@ -91,7 +91,7 @@ func ListCDNRealIPGroups() ([]models.CDNRealIPGroup, error) {
 	for rows.Next() {
 		group, err := scanCDNRealIPGroup(rows.Scan)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		groups = append(groups, group)
 	}
@@ -116,7 +116,7 @@ func GetWebsiteCDNRealIPGroups(websiteID int) ([]models.CDNRealIPGroup, error) {
 	for rows.Next() {
 		group, err := scanCDNRealIPGroup(rows.Scan)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		groups = append(groups, group)
 	}
@@ -124,16 +124,6 @@ func GetWebsiteCDNRealIPGroups(websiteID int) ([]models.CDNRealIPGroup, error) {
 		groups = []models.CDNRealIPGroup{}
 	}
 	return groups, rows.Err()
-}
-
-func LoadWebsiteCDNRealIPGroups(site *models.Website) {
-	if site == nil {
-		return
-	}
-	groups, err := GetWebsiteCDNRealIPGroups(site.ID)
-	if err == nil {
-		site.CDNRealIPGroups = groups
-	}
 }
 
 func ResolveCDNRealIPRuntime(site *models.Website) (*CDNRealIPRuntime, error) {
@@ -236,7 +226,9 @@ func CombinedCDNRealIPRangesForFail2ban() string {
 func scanCDNRealIPGroup(scan func(dest ...interface{}) error) (models.CDNRealIPGroup, error) {
 	var group models.CDNRealIPGroup
 	var builtin, enabled int
-	err := scan(&group.ID, &group.Name, &group.Provider, &group.HeaderName, &group.IPRanges, &builtin, &enabled, &group.Description, &group.CreatedAt, &group.UpdatedAt)
+	var description sql.NullString
+	err := scan(&group.ID, &group.Name, &group.Provider, &group.HeaderName, &group.IPRanges, &builtin, &enabled, &description, &group.CreatedAt, &group.UpdatedAt)
+	group.Description = description.String
 	group.Builtin = builtin == 1
 	group.Enabled = enabled == 1
 	return group, err

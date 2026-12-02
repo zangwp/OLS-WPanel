@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,53 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLiteSpeedCachePluginParentOwnership(t *testing.T) {
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		account, err = user.Lookup("nobody")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid, gid, err := siteUserIDs(account.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing-content-%t", existing), func(t *testing.T) {
+			webRoot := t.TempDir()
+			content := filepath.Join(webRoot, "wp-content")
+			if existing {
+				if err := os.Mkdir(content, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plugins, err := openLiteSpeedCachePluginParent(webRoot, account.Username)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer plugins.Close()
+			for _, dir := range []string{content, filepath.Join(content, "plugins")} {
+				info, err := os.Stat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantUID, wantGID, wantMode := uid, gid, os.FileMode(0755)
+				if dir == content && existing {
+					wantUID, wantGID, wantMode = os.Geteuid(), os.Getegid(), 0700
+				}
+				u, g, err := fileOwnerIDs(info)
+				if err != nil || u != wantUID || g != wantGID || info.Mode().Perm() != wantMode {
+					t.Fatalf("%s: got %d:%d %o, want %d:%d %o: %v", dir, u, g, info.Mode().Perm(), wantUID, wantGID, wantMode, err)
+				}
+			}
+		})
+	}
+}
 
 func liteSpeedCachePublishFixture(t *testing.T) (archive, digest, webRoot, plugins string) {
 	t.Helper()

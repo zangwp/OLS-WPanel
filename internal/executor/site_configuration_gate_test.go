@@ -1,36 +1,55 @@
 package executor
 
 import (
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/models"
-	_ "modernc.org/sqlite"
 )
+
+func TestVHostWritersSerializeOnlyTheSameSite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := lockSiteVHostWrite(7)
+		finished := make(chan struct{})
+		go func() {
+			unlock := lockSiteVHostWrite(7)
+			unlock()
+			close(finished)
+		}()
+		synctest.Wait()
+		select {
+		case <-finished:
+			t.Fatal("second writer entered during publication")
+		default:
+		}
+		unlockOther := lockSiteVHostWrite(8)
+		unlockOther()
+		release()
+		<-finished
+		if _, ok := vhostWriters.Load(7); ok {
+			t.Fatal("finished site retained its writer slot")
+		}
+	})
+}
 
 func withPausedConfigurationTestDB(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(privateSecurityTestDirectory(t), "paused-sites.db"))
-	if err != nil {
+	openTestDB(t)
+	db := database.GetDB()
+	id := insertRegenTestWebsite(t, "example.com", filepath.Join(t.TempDir(), "site.conf"), "paused")
+	if _, err := db.Exec(`UPDATE websites SET id=7, site_type='php' WHERE id=?`, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE websites (id INTEGER PRIMARY KEY, status TEXT NOT NULL, maintenance_security TEXT NOT NULL DEFAULT '{}');
-		CREATE TABLE website_ai_development_access (site_id INTEGER PRIMARY KEY);
-		CREATE TABLE site_migration_locks (domain TEXT NOT NULL, site_id INTEGER, migration_site_id TEXT NOT NULL, direction TEXT NOT NULL, status TEXT NOT NULL);
-		INSERT INTO websites(id,status) VALUES (7,'paused')`); err != nil {
-		db.Close()
+	if _, err := db.Exec(`INSERT INTO site_migration_peers(id) VALUES('peer');
+		INSERT INTO site_migration_batches(id,peer_id,direction) VALUES('batch','peer','source');
+		INSERT INTO site_migration_sites(id,batch_id,source_domain,target_domain,site_type)
+		VALUES('migration_0000001','batch','example.com','example.com','php')`); err != nil {
 		t.Fatal(err)
 	}
-	previous := database.DB
-	database.DB = db
-	t.Cleanup(func() {
-		database.DB = previous
-		db.Close()
-	})
 }
 
 func TestUpdateDomainsRejectsActiveMigrationBeforeConfigurationChanges(t *testing.T) {

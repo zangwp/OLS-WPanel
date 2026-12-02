@@ -18,8 +18,9 @@ func TestPanelUpdateCandidateOnlyServesHealthUntilAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := make(chan struct{})
+	initialized := make(chan struct{})
 	var served []string
-	handler := gatePanelStartupHTTP(ready, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := gatePanelStartupHTTP(ready, initialized, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served = append(served, r.Method+" "+r.URL.Path)
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -32,6 +33,9 @@ func TestPanelUpdateCandidateOnlyServesHealthUntilAcceptance(t *testing.T) {
 	if health := request(http.MethodGet, "/healthz"); health.Code != http.StatusOK {
 		t.Fatalf("health check blocked: %d", health.Code)
 	}
+	if ready := request(http.MethodGet, "/readyz"); ready.Code != http.StatusServiceUnavailable {
+		t.Fatal("restore accepted while only maintenance health was available")
+	}
 	if pending := request(http.MethodPost, "/panel/api/settings"); pending.Code != http.StatusServiceUnavailable || pending.Header().Get("Retry-After") == "" {
 		t.Fatalf("pending candidate accepted a write: status=%d headers=%v", pending.Code, pending.Header())
 	}
@@ -41,6 +45,10 @@ func TestPanelUpdateCandidateOnlyServesHealthUntilAcceptance(t *testing.T) {
 	if err := waitForPanelAcceptance(context.Background(), planPath, nil, time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
+	close(initialized)
+	if probe := request(http.MethodGet, "/readyz"); probe.Code != http.StatusOK {
+		t.Fatal("completed startup could not be verified before releasing ordinary HTTP")
+	}
 	if pending := request(http.MethodPost, "/panel/api/settings"); pending.Code != http.StatusServiceUnavailable {
 		t.Fatal("normal requests must wait until startup recovery completes")
 	}
@@ -48,7 +56,7 @@ func TestPanelUpdateCandidateOnlyServesHealthUntilAcceptance(t *testing.T) {
 	if accepted := request(http.MethodPost, "/panel/api/settings"); accepted.Code != http.StatusOK {
 		t.Fatalf("accepted candidate blocked a write: %d", accepted.Code)
 	}
-	if calls := strings.Join(served, ","); calls != "GET /healthz,POST /panel/api/settings" {
+	if calls := strings.Join(served, ","); calls != "GET /healthz,GET /readyz,POST /panel/api/settings" {
 		t.Fatalf("unexpected router calls: %s", calls)
 	}
 }

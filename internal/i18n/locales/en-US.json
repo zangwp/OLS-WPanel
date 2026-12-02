@@ -3223,6 +3223,8 @@
     "confirm_restore_db_backup": "Confirm restoring from this backup?\n\nThe panel will create a safe backup first. The panel will restart automatically after restoration.\nIf the panel fails to start, the safety backup can be used for rollback.",
     "confirm_system_update": "Confirm running the full system package update?\n\nThe task continues in the background if this page is closed or refreshed. OLS WPanel will check the package state and core services when it finishes.",
     "confirm_update_version": "Confirm update to {{version}}? The panel may be briefly unavailable during the update.",
+    "update_target_required": "Reload the panel page and confirm the version to install.",
+    "update_target_changed": "The available release changed. Review the new version and confirm the update again.",
     "connection_failed": "Connection failed",
     "connection_failed_with_reason": "Connection failed: {{reason}}",
     "connection_ok": "Connection successful",

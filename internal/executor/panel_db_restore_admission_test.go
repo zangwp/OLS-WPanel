@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -81,6 +82,12 @@ CREATE TABLE admin_users(id INTEGER); CREATE TABLE websites(id INTEGER); CREATE 
 				}
 				if len(args) < 4 || args[len(args)-4] != "--config" || args[len(args)-3] != configPath {
 					t.Fatalf("restore did not pass the daemon's config: %q", args)
+				}
+				path := args[len(args)-1]
+				data, err := os.ReadFile(path)
+				var published panelDBRestorePlan
+				if err != nil || json.Unmarshal(data, &published) != nil || !published.VerifyStartup || published.StartupAuthorized {
+					t.Fatal("restore handoff did not start with a closed two-phase plan")
 				}
 				if release, err := panelOperations.acquire(); !errors.Is(err, ErrPanelOperationsClosed) {
 					if release != nil {
@@ -198,6 +205,9 @@ func TestBusyAutoUpdatePreservesMaturityAndRetriesNextTick(t *testing.T) {
 	}
 	mature := time.Now().Add(-time.Hour).Format(time.RFC3339)
 	setSecuritySetting("panel_auto_update_last_target_version", "v2.0.1")
+	if _, err := db.Exec(`UPDATE security_settings SET updated_at=? WHERE skey='panel_auto_update_last_target_version'`, mature); err != nil {
+		t.Fatal(err)
+	}
 	setSecuritySetting("panel_auto_update_last_attempt_at", mature)
 	setSecuritySetting("panel_auto_update_last_check_at", time.Now().Format(time.RFC3339))
 	recordPanelUpdateStage("auto", "v2.0.1", "busy", "skipped", ErrPanelOperationsBusy.Error())
@@ -210,7 +220,8 @@ func TestBusyAutoUpdatePreservesMaturityAndRetriesNextTick(t *testing.T) {
 	if got := readSecuritySetting("panel_auto_update_last_stage"); got != "busy" {
 		t.Fatalf("missing busy reason: %s", got)
 	}
-	settings := autoUpdateSettings{LastTargetVersion: "v2.0.1", LastAttemptAt: parseSettingTime("panel_auto_update_last_attempt_at"), LastCheckAt: parseSettingTime("panel_auto_update_last_check_at"), ReleaseDelay: 15 * time.Minute}
+	settings := readAutoUpdateSettings()
+	settings.ReleaseDelay = 15 * time.Minute
 	if !shouldFetchForAutoUpdate(settings, time.Now()) {
 		t.Fatal("busy tick prevented next scheduler retry")
 	}

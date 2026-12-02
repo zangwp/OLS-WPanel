@@ -3,6 +3,7 @@ package database
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ func panelBackupSample(t *testing.T, path string) string {
 func TestBackupDatabaseSameSecondPreservesExistingValidSnapshot(t *testing.T) {
 	dir, db := setupPanelBackupTestDB(t)
 	now := time.Date(2026, 10, 10, 2, 30, 0, 0, time.Local)
-	first, err := backupDatabaseAt(dir, now)
+	first, err := backupDatabaseAt(dir, now, syncBackupDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestBackupDatabaseSameSecondPreservesExistingValidSnapshot(t *testing.T) {
 	if _, err := db.Exec(`UPDATE sample SET value = 'changed'`); err != nil {
 		t.Fatal(err)
 	}
-	second, err := backupDatabaseAt(dir, now)
+	second, err := backupDatabaseAt(dir, now, syncBackupDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +110,7 @@ func TestBackupDatabaseRapidSameSecondSnapshotsRemainDistinctAndOrdered(t *testi
 		if _, err := db.Exec(`UPDATE sample SET value = ?`, value); err != nil {
 			t.Fatal(err)
 		}
-		path, err := backupDatabaseAt(dir, now)
+		path, err := backupDatabaseAt(dir, now, syncBackupDirectory)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,7 +140,7 @@ func TestBackupDatabaseFailureOnlyCleansItsReservedFile(t *testing.T) {
 	now := time.Date(2026, 10, 10, 2, 30, 0, 0, time.Local)
 	snapshots := make(map[string][]byte)
 	for i := 0; i < 2; i++ {
-		path, err := backupDatabaseAt(dir, now)
+		path, err := backupDatabaseAt(dir, now, syncBackupDirectory)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +153,7 @@ func TestBackupDatabaseFailureOnlyCleansItsReservedFile(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if path, err := backupDatabaseAt(dir, now); err == nil || path != "" {
+	if path, err := backupDatabaseAt(dir, now, syncBackupDirectory); err == nil || path != "" {
 		t.Fatalf("closed database should fail: path=%q error=%v", path, err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -167,6 +168,50 @@ func TestBackupDatabaseFailureOnlyCleansItsReservedFile(t *testing.T) {
 		if err := VerifyDBBackup(path); err != nil {
 			t.Fatalf("existing snapshot is no longer valid: %v", err)
 		}
+	}
+}
+
+func TestBackupDirectorySyncFailurePreservesVerifiedCopies(t *testing.T) {
+	dir, _ := setupPanelBackupTestDB(t)
+	now := time.Now()
+	old, err := backupDatabaseAt(dir, now, syncBackupDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeError := errors.New("directory writeback failed")
+	result, err := backupDatabaseAt(dir, now, func(path string) error {
+		if path != dir {
+			t.Fatalf("unexpected directory %q", path)
+		}
+		return writeError
+	})
+	if result != "" || !errors.Is(err, writeError) {
+		t.Fatalf("reported successful backup after sync failure: %q, %v", result, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("existing and newly linked snapshots should remain: %v, %v", entries, err)
+	}
+	for _, entry := range entries {
+		if err := VerifyDBBackup(filepath.Join(dir, entry.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := panelBackupSample(t, old); got != "original" {
+		t.Fatalf("previous backup = %q", got)
+	}
+}
+
+func TestNewBackupDirectorySyncsParentsBeforePublication(t *testing.T) {
+	dir, _ := setupPanelBackupTestDB(t)
+	nested := filepath.Join(dir, "nested")
+	var synced []string
+	_, err := backupDatabaseAt(nested, time.Now(), func(path string) error {
+		synced = append(synced, path)
+		return syncBackupDirectory(path)
+	})
+	if err != nil || len(synced) != 3 || synced[0] != filepath.Dir(dir) || synced[1] != dir || synced[2] != nested {
+		t.Fatalf("synced %v, error %v", synced, err)
 	}
 }
 

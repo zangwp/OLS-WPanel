@@ -76,15 +76,31 @@ func (h *UpdateHandler) Status(c *gin.Context) {
 }
 
 func (h *UpdateHandler) Update(c *gin.Context) {
+	var request struct {
+		TargetVersion string `json:"target_version" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "settings.update_target_required")))
+		return
+	}
 	latest, err := executor.ExecutePanelUpdate(executor.PanelUpdateOptions{
-		Trigger:        "manual",
-		CurrentVersion: h.CurrentVersion,
-		Proxy:          getGithubProxy(),
-		ConfigPath:     h.ConfigPath,
-		Config:         h.Config,
-		UseWatchdog:    true,
+		Trigger:         "manual",
+		CurrentVersion:  h.CurrentVersion,
+		ExpectedVersion: request.TargetVersion,
+		Proxy:           getGithubProxy(),
+		ConfigPath:      h.ConfigPath,
+		Config:          h.Config,
+		UseWatchdog:     true,
 	})
 	if err != nil {
+		if errors.Is(err, executor.ErrPanelUpdateTargetChanged) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "error_code": "panel_update_target_changed", "message": i18n.TE(c.Request, "settings.update_target_changed")})
+			return
+		}
+		if errors.Is(err, executor.ErrPanelUpdateConfirmationRequired) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "settings.update_target_required")))
+			return
+		}
 		code := http.StatusInternalServerError
 		if errors.Is(err, executor.ErrPanelOperationsBusy) || errors.Is(err, executor.ErrPanelOperationsClosed) || strings.Contains(err.Error(), "已有更新任务") {
 			code = http.StatusConflict

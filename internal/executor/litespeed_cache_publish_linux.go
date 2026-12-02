@@ -23,7 +23,7 @@ func publishLiteSpeedCachePackage(ctx context.Context, archivePath, expectedSHA2
 	if !wpInventoryUserPattern.MatchString(systemUser) {
 		return errors.New("invalid LiteSpeed Cache system user")
 	}
-	plugins, err := openLiteSpeedCachePluginParent(webRoot, true)
+	plugins, err := openLiteSpeedCachePluginParent(webRoot, systemUser)
 	if err != nil {
 		return fmt.Errorf("open WordPress plugin directory: %w", err)
 	}
@@ -119,7 +119,7 @@ func publishLiteSpeedCachePackage(ctx context.Context, archivePath, expectedSHA2
 	return nil
 }
 
-func openLiteSpeedCachePluginParent(webRoot string, create bool) (*os.File, error) {
+func openLiteSpeedCachePluginParent(webRoot, systemUser string) (*os.File, error) {
 	if !filepath.IsAbs(webRoot) || filepath.Clean(webRoot) != webRoot || webRoot == "/" {
 		return nil, errors.New("invalid WordPress root")
 	}
@@ -129,7 +129,7 @@ func openLiteSpeedCachePluginParent(webRoot string, create bool) (*os.File, erro
 	}
 	current := os.NewFile(uintptr(rootFD), "/")
 	for _, part := range strings.Split(strings.TrimPrefix(webRoot, "/"), "/") {
-		next, err := openLiteSpeedCacheChildDirectory(current, part, false)
+		next, err := openLiteSpeedCacheChildDirectory(current, part, "")
 		current.Close()
 		if err != nil {
 			return nil, err
@@ -137,7 +137,7 @@ func openLiteSpeedCachePluginParent(webRoot string, create bool) (*os.File, erro
 		current = next
 	}
 	for _, part := range []string{"wp-content", "plugins"} {
-		next, err := openLiteSpeedCacheChildDirectory(current, part, create)
+		next, err := openLiteSpeedCacheChildDirectory(current, part, systemUser)
 		current.Close()
 		if err != nil {
 			return nil, err
@@ -147,13 +147,24 @@ func openLiteSpeedCachePluginParent(webRoot string, create bool) (*os.File, erro
 	return current, nil
 }
 
-func openLiteSpeedCacheChildDirectory(parent *os.File, name string, create bool) (*os.File, error) {
+func openLiteSpeedCacheChildDirectory(parent *os.File, name, systemUser string) (*os.File, error) {
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if create && errors.Is(err, unix.ENOENT) {
-		if mkdirErr := unix.Mkdirat(int(parent.Fd()), name, 0755); mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
-			return nil, mkdirErr
+	if systemUser != "" && errors.Is(err, unix.ENOENT) {
+		owner, err := SiteFileOwnership(systemUser)
+		if err != nil {
+			return nil, fmt.Errorf("resolve plugin directory owner: %w", err)
 		}
-		fd, err = unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		root, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		child, err := EnsureRootDirectory(root, name, 0755, owner)
+		if err != nil {
+			return nil, err
+		}
+		defer child.Close()
+		return child.Open(".")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("directory %s must exist without symbolic links: %w", name, err)
@@ -174,7 +185,7 @@ func requireLiteSpeedCacheAbsent(plugins *os.File) error {
 }
 
 func sameLiteSpeedCachePluginParent(webRoot string, expected *os.File) error {
-	actual, err := openLiteSpeedCachePluginParent(webRoot, false)
+	actual, err := openLiteSpeedCachePluginParent(webRoot, "")
 	if err != nil {
 		return fmt.Errorf("WordPress plugin directory changed during installation: %w", err)
 	}
