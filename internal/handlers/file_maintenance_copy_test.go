@@ -1,7 +1,14 @@
 package handlers
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/user"
+	"strings"
+
+	"github.com/gin-gonic/gin"
 	"path/filepath"
 	"testing"
 	"time"
@@ -32,7 +39,7 @@ func TestMaintenanceMoveRechecksSourceBeforeDeletion(t *testing.T) {
 			if err := checkTransferFileLock(1, 0, items, true); err != nil {
 				t.Fatalf("move precheck: %v", err)
 			}
-			if err := copyFileOrDirWithOverwrite(root, destRoot, source, dest, false, fileCopyWriteGuard(0)); err != nil {
+			if err := copyFileOrDirWithOverwrite(root, destRoot, source, dest, nil, false, fileCopyWriteGuard(0)); err != nil {
 				t.Fatal(err)
 			}
 			// Deterministically model expiry/relock between copying and deletion.
@@ -48,7 +55,7 @@ func TestMaintenanceMoveRechecksSourceBeforeDeletion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = removeTransferredSource(1, source)
+			err = renameSitePath(1, root, source, filepath.Join(root, "moved"), false)
 			if phase == "unlocked" {
 				if err != nil {
 					t.Fatalf("valid window: %v", err)
@@ -100,7 +107,7 @@ func TestMaintenanceSameSiteRenameRechecksBeforeMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = renameTransferredPath(1, source, dest)
+			err = renameSitePath(1, root, source, dest, false)
 			if phase == "unlocked" {
 				if err != nil {
 					t.Fatal(err)
@@ -164,12 +171,125 @@ func TestMaintenanceCopyChecksDuringActualTraversal(t *testing.T) {
 				}
 				return fileCopyWriteGuard(1)(path, dir)
 			}
-			if err := copyFileOrDirWithOverwrite(source, root, source, dest, false, guard); !isFileLockWriteError(err) {
+			if err := copyFileOrDirWithOverwrite(source, root, source, dest, nil, false, guard); !isFileLockWriteError(err) {
 				t.Fatalf("copy allowed after %s: %v", phase, err)
 			}
 			if _, err := os.Stat(filepath.Join(dest, "b.php")); !os.IsNotExist(err) {
 				t.Fatal("opened a new file after relock")
 			}
 		})
+	}
+}
+
+func TestMergedMoveKeepsOpenWriterOnDestination(t *testing.T) {
+	root := t.TempDir()
+	source, dest := filepath.Join(root, "source"), filepath.Join(root, "dest")
+	for _, dir := range []string{source, dest} {
+		if err := os.MkdirAll(filepath.Join(dir, "deep"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "deep", "note"), []byte("before"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(source, "deep", "note"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := renameSitePath(0, root, source, dest, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(" later"); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(dest, "deep", "note"))
+	if err != nil || string(content) != "before later" {
+		t.Fatalf("write lost: %q %v", content, err)
+	}
+	if _, err := os.Lstat(source); !os.IsNotExist(err) {
+		t.Fatal("source not removed", err)
+	}
+}
+
+func TestManagedDirectoryOwnerRunsOnlyForNewDirectories(t *testing.T) {
+	root := t.TempDir()
+	existing := filepath.Join(root, "existing")
+	if err := os.Mkdir(existing, 0755); err != nil {
+		t.Fatal(err)
+	}
+	created := 0
+	owner := func(f *os.File) error {
+		info, err := f.Stat()
+		if err != nil || !info.IsDir() {
+			t.Fatal("expected held directory", err)
+		}
+		created++
+		return nil
+	}
+	for i := 0; i < 2; i++ {
+		if err := mkdirManagedPath(root, filepath.Join(existing, "one", "two"), 0755, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if created != 2 {
+		t.Fatalf("ownership updates = %d, want 2", created)
+	}
+}
+
+func TestCrossSiteMoveReportsRetainedOriginal(t *testing.T) {
+	source, target := setupFileMutationSites(t)
+	useFileMutationTestKernel(t)
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.GetDB().Exec("UPDATE websites SET system_user=? WHERE id=2", account.Username); err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("tree", "nested", "note")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(source, rel)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, rel), []byte("before"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(out)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/files/move", strings.NewReader(`{"site_id":1,"dest_site_id":2,"src_path":"/","dest_path":"/","names":["tree"]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	(&FileHandler{}).Move(c)
+	var result struct {
+		Success bool
+		Data    struct {
+			Performed string
+			Retained  bool `json:"source_retained"`
+			Copied    int
+		}
+	}
+	if err := json.Unmarshal(out.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if out.Code != 200 || !result.Success || result.Data.Performed != "copy" || !result.Data.Retained || result.Data.Copied != 1 {
+		t.Fatalf("response=%d %s", out.Code, out.Body.String())
+	}
+	if err := os.WriteFile(filepath.Join(source, rel), []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(target, rel)); err != nil || string(data) != "before" {
+		t.Fatalf("target=%q err=%v", data, err)
+	}
+}
+
+func TestDirectoryCopyRejectsAliasCycle(t *testing.T) {
+	root, output := t.TempDir(), t.TempDir()
+	if err := os.Symlink(root, filepath.Join(root, "loop")); err != nil {
+		t.Skip(err)
+	}
+	if err := copyFileOrDir(root, output, root, filepath.Join(output, "copy")); err == nil {
+		t.Fatal("accepted directory cycle")
+	}
+	if _, err := os.Lstat(filepath.Join(output, "copy", "loop", "loop")); !os.IsNotExist(err) {
+		t.Fatal("revisited directory", err)
 	}
 }

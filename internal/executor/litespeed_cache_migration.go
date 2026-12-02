@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -127,7 +126,7 @@ func MigrateLiteSpeedCacheSettings(ctx context.Context, cfg *config.Config, site
 		return fmt.Errorf("unlock the WordPress site before cache migration")
 	}
 	path := filepath.Join(site.WebRoot, "wp-config.php")
-	before, err := os.ReadFile(path)
+	before, err := readSiteWPConfig(site.WebRoot)
 	if err != nil {
 		return err
 	}
@@ -146,7 +145,7 @@ func MigrateLiteSpeedCacheSettings(ctx context.Context, cfg *config.Config, site
 	if _, err = runner.Collect(ctx, cfg, site, false); err != nil {
 		return fmt.Errorf("cache settings migration failed; overrides retained: %w", err)
 	}
-	current, err := os.ReadFile(path)
+	current, err := readSiteWPConfig(site.WebRoot)
 	if err != nil {
 		return err
 	}
@@ -154,5 +153,5 @@ func MigrateLiteSpeedCacheSettings(ctx context.Context, cfg *config.Config, site
 	if err != nil {
 		return err
 	}
-	return writeWPConfig(path, next)
+	return writeManagedPHPFile(site.WebRoot, path, next, 0600)
 }

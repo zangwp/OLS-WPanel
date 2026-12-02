@@ -95,18 +95,17 @@ func (h *SettingsHandler) updateBasicAuthAccount(c *gin.Context, req settingsUpd
 		log.Printf("account configuration write failed: %v", err)
 		return fail("写入入口认证配置失败")
 	}
+	credentials := config.BasicAuthConfig{Username: username, PasswordHash: hash}
 	if err = tx.Commit(); err != nil {
 		if rollbackErr := writeAccountConfig(h.configPath(), original); rollbackErr != nil {
 			// Keep live and on-disk credentials aligned when filesystem recovery fails.
-			config.AppConfig.BasicAuth.Username, _ = basic["username"].(string)
-			config.AppConfig.BasicAuth.PasswordHash, _ = basic["password_hash"].(string)
+			config.AppConfig.SetBasicAuthCredentials(credentials)
 			log.Printf("account configuration rollback failed: %v", rollbackErr)
 			return fail("凭据已更改，但审计提交及配置回滚失败，请检查面板日志")
 		}
 		return fail("审计提交失败，入口认证配置已恢复")
 	}
-	config.AppConfig.BasicAuth.Username = username
-	config.AppConfig.BasicAuth.PasswordHash = hash
+	config.AppConfig.SetBasicAuthCredentials(credentials)
 	token, _ := c.Cookie("wp_session")
 	middleware.GlobalSessionStore.DeleteOthers(c.GetString("session_username"), token)
 	h.Auth.dispatchSecurityNotifications(c)

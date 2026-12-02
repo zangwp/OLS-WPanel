@@ -64,8 +64,15 @@ func (h *UpdateHandler) Check(c *gin.Context) {
 	}))
 }
 
+var updateProcessStarted = time.Now().UTC().Format(time.RFC3339Nano)
+
 func (h *UpdateHandler) Status(c *gin.Context) {
-	c.JSON(http.StatusOK, models.SuccessResponse(executor.SnapshotPanelUpdateStatus()))
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, models.SuccessResponse(struct {
+		executor.PanelUpdateStatus
+		CurrentVersion string `json:"current_version"`
+		Instance       string `json:"instance"`
+	}{executor.SnapshotPanelUpdateStatus(), h.CurrentVersion, updateProcessStarted}))
 }
 
 func (h *UpdateHandler) Update(c *gin.Context) {
@@ -88,6 +95,7 @@ func (h *UpdateHandler) Update(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
-		"message": fmt.Sprintf("正在更新到 %s，面板即将重启并执行健康检查...", latest.TagName),
+		"target_version": latest.TagName,
+		"message":        fmt.Sprintf("正在更新到 %s，面板即将重启并执行健康检查...", latest.TagName),
 	}))
 }

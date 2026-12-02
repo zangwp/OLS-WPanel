@@ -179,22 +179,22 @@ func LoadPHPRuntimeConfig() PHPRuntimeConfig {
 		return cfg
 	}
 	content := string(data)
-	if v := findIniValue(content, "memory_limit"); v != "" {
+	if v := PHPIniValue(content, "memory_limit"); v != "" {
 		cfg.MemoryLimit = v
 	}
-	if v := findIniValue(content, "upload_max_filesize"); v != "" {
+	if v := PHPIniValue(content, "upload_max_filesize"); v != "" {
 		cfg.UploadMaxFilesize = v
 	}
-	if v := findIniValue(content, "post_max_size"); v != "" {
+	if v := PHPIniValue(content, "post_max_size"); v != "" {
 		cfg.PostMaxSize = v
 	}
-	if v := findIniValue(content, "max_execution_time"); v != "" {
+	if v := PHPIniValue(content, "max_execution_time"); v != "" {
 		cfg.MaxExecutionTime = v
 	}
-	if v := findIniValue(content, "max_input_time"); v != "" {
+	if v := PHPIniValue(content, "max_input_time"); v != "" {
 		cfg.MaxInputTime = v
 	}
-	if v := findIniValue(content, "max_input_vars"); v != "" {
+	if v := PHPIniValue(content, "max_input_vars"); v != "" {
 		cfg.MaxInputVars = v
 	}
 	return cfg
@@ -221,42 +221,61 @@ opcache.save_comments = ` + phpOpcacheStaticDefaults["opcache.save_comments"] + 
 `
 }
 
-func ensureIniValue(content, key, value string) string {
-	if findIniValue(content, key) != "" {
-		return content
-	}
-	return strings.TrimRight(content, "\n") + "\n" + key + " = " + value + "\n"
-}
-
-// setIniValue replaces an existing key's value and leaves content unchanged
-// when the key is missing; callers must handle adding missing keys.
-func setIniValue(content, key, value string) string {
-	lines := strings.Split(content, "\n")
+// PHP applies the last scalar directive in global scope. PATH and HOST
+// sections start per-directory or per-host configuration for the rest of this file.
+func phpIniDirective(lines []string, key string) (last, globalEnd int, value string) {
+	last, globalEnd = -1, len(lines)
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, ";") || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, key+" =") || strings.HasPrefix(trimmed, key+"=") {
-			lines[i] = key + " = " + value
-			return strings.Join(lines, "\n")
-		}
-	}
-	return content
-}
-
-func findIniValue(content, key string) string {
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, ";") || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, key+" =") || strings.HasPrefix(trimmed, key+"=") {
-			parts := strings.SplitN(trimmed, "=", 2)
-			if len(parts) == 2 {
-				return strings.TrimSpace(parts[1])
+		text := strings.TrimSpace(line)
+		if strings.HasPrefix(text, "[") {
+			if section, _, ok := strings.Cut(text[1:], "="); ok && (strings.EqualFold(strings.TrimSpace(section), "PATH") || strings.EqualFold(strings.TrimSpace(section), "HOST")) {
+				globalEnd = i
+				break
 			}
 		}
+		name, raw, ok := strings.Cut(text, "=")
+		if !ok || strings.TrimSpace(name) != key {
+			continue
+		}
+		raw, _, _ = strings.Cut(raw, ";") // Managed settings are scalar numbers, sizes and switches.
+		value = strings.TrimSpace(raw)
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		last = i
 	}
-	return ""
+	return
+}
+
+func PHPIniValue(content, key string) string {
+	_, _, value := phpIniDirective(strings.Split(content, "\n"), key)
+	return value
+}
+
+func SetPHPIniValue(content, key, value string) string {
+	lines := strings.Split(content, "\n")
+	i, end, _ := phpIniDirective(lines, key)
+	if i >= 0 {
+		prefix, raw, _ := strings.Cut(lines[i], "=")
+		comment := ""
+		if _, suffix, ok := strings.Cut(raw, ";"); ok {
+			comment = " ;" + suffix
+		}
+		lines[i] = prefix + "= " + value + comment
+	} else {
+		if end == len(lines) && end > 0 && lines[end-1] == "" {
+			end--
+		}
+		lines = append(lines, "")
+		copy(lines[end+1:], lines[end:])
+		lines[end] = key + " = " + value
+	}
+	return strings.Join(lines, "\n")
+}
+
+func ensureIniValue(content, key, value string) string {
+	if i, _, _ := phpIniDirective(strings.Split(content, "\n"), key); i >= 0 {
+		return content
+	}
+	return SetPHPIniValue(content, key, value)
 }

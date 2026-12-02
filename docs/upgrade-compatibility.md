@@ -61,6 +61,10 @@ The panel no longer provides a second WordPress page-cache switch. It prepares s
 
 ## Release and installation entry
 
+The first online upgrade from v2.2.8 runs the watchdog from the backed-up v2.2.8 binary. Use a release with unchanged SQLite migrations for this transition and keep a separate panel database backup. If that watchdog is interrupted, inspect the update state and recovery logs before retrying the upgrade.
+
+Updates initiated with the new watchdog keep a private, verified SQLite snapshot and a durable recovery plan. On startup the panel can resume an interrupted watchdog for that plan. Panel requests wait until the health check or rollback finishes. Both signed rollback and manual panel database restore isolate SQLite journal files before publishing the replacement database.
+
 ### v2.0.0 upgrade
 
 No schema migration is added. Saved retention counts, site protection settings, Cloudflare bindings and automatic-update policies are retained. Updates and panel database restores now refuse admission while managed queue/site work is active; wait for those operations to finish instead of restarting the service to bypass the gate.

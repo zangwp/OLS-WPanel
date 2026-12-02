@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -26,7 +25,7 @@ func FixWPConfigCredentials(webRoot, domain, dbName, dbUser, tablePrefix string)
 	if err != nil {
 		return fmt.Errorf("wp-config.php 路径不安全: %w", err)
 	}
-	content, err := os.ReadFile(configPath)
+	content, err := readSiteWPConfig(webRoot)
 	if err != nil {
 		return fmt.Errorf("读取 wp-config.php 失败 (路径: %s): %w", configPath, err)
 	}
@@ -77,12 +76,18 @@ func FixWPConfigCredentials(webRoot, domain, dbName, dbUser, tablePrefix string)
 }
 
 func generateWPConfig(webRoot, domain, dbName, dbUser, dbPassword string) error {
+	return generateWPConfigWithTablePrefix(webRoot, domain, dbName, dbUser, dbPassword, generateWPTablePrefix())
+}
+
+func generateWPConfigWithTablePrefix(webRoot, domain, dbName, dbUser, dbPassword, tablePrefix string) error {
+	if !IsValidWPTablePrefix(tablePrefix) {
+		return fmt.Errorf("invalid WordPress table prefix")
+	}
 	salts, err := generateWPSalts()
 	if err != nil {
 		salts = fallbackSalts()
 	}
 	cacheSalt := wpCacheKeySalt(domain)
-	tablePrefix := generateWPTablePrefix()
 
 	config := fmt.Sprintf(`<?php
 /**
@@ -149,7 +154,7 @@ require_once ABSPATH . 'wp-settings.php';
 
 	configPath := filepath.Join(webRoot, "wp-config.php")
 	config = renderWPNativePolicy(config, false, true)
-	return os.WriteFile(configPath, []byte(config), 0600)
+	return writeManagedPHPFile(webRoot, configPath, []byte(config), 0600)
 }
 
 func replaceWPTablePrefix(content, tablePrefix string) (string, bool) {
@@ -177,8 +182,7 @@ func replaceWPTablePrefix(content, tablePrefix string) (string, bool) {
 }
 
 func ReadWPTablePrefix(webRoot string) (string, error) {
-	configPath := filepath.Join(webRoot, "wp-config.php")
-	content, err := os.ReadFile(configPath)
+	content, err := readSiteWPConfig(webRoot)
 	if err != nil {
 		return "", err
 	}
@@ -264,14 +268,14 @@ func ConfigureLiteSpeedObjectCacheReversible(webRoot, domain string) (func() err
 	}
 	return func() error {
 		configPath := filepath.Join(webRoot, "wp-config.php")
-		current, err := os.ReadFile(configPath)
+		current, err := readSiteWPConfig(webRoot)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(current, after) {
 			return errWPConfigChanged
 		}
-		return writeWPConfig(configPath, before)
+		return writeManagedPHPFile(webRoot, configPath, before, 0600)
 	}, nil
 }
 

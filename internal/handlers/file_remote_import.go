@@ -20,7 +20,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/zangwp/OLS-WPanel/internal/executor"
 	"github.com/zangwp/OLS-WPanel/internal/i18n"
 	"github.com/zangwp/OLS-WPanel/internal/models"
 )
@@ -123,21 +122,10 @@ func (h *FileHandler) RemoteImport(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(i18n.TE(c.Request, "files.target_is_directory")))
 		return
 	}
-	var siteRoot, systemUser string
-	if *req.SiteID != 0 {
-		site := getWebsiteByID(*req.SiteID)
-		if site == nil {
-			c.JSON(http.StatusNotFound, models.ErrorResponse(i18n.TE(c.Request, "website.not_found")))
-			return
-		}
-		siteRoot = site.WebRoot
-		systemUser = site.SystemUser
-	}
-
 	task := createRemoteImportTask(filename, lang)
 	transferred = true
 	startFileMutationWorker(lease, func() {
-		runRemoteImport(task.ID, u.String(), req.AllowInsecureTLS, *req.SiteID, destPath, siteRoot, systemUser)
+		runRemoteImport(task.ID, u.String(), req.AllowInsecureTLS, *req.SiteID, basePath, destPath)
 	})
 
 	c.JSON(http.StatusOK, models.SuccessResponse(taskSnapshot(task.ID)))
@@ -223,15 +211,7 @@ func updateRemoteImportTask(id string, update func(*remoteImportTask)) {
 	task.UpdatedAt = time.Now().Unix()
 }
 
-func runRemoteImport(taskID, rawURL string, allowInsecureTLS bool, siteID int, destPath, siteRoot, systemUser string) {
-	tmpPath := destPath + ".download_tmp-" + filepath.Base(taskID)
-	copyOK := false
-	defer func() {
-		if !copyOK {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
+func runRemoteImport(taskID, rawURL string, allowInsecureTLS bool, siteID int, basePath, destPath string) {
 	updateRemoteImportTask(taskID, func(t *remoteImportTask) {
 		t.Status = "downloading"
 		t.Message = i18n.T(t.Lang, "files.remote_import_downloading")
@@ -277,72 +257,44 @@ func runRemoteImport(taskID, rawURL string, allowInsecureTLS bool, siteID int, d
 		}
 	}
 
-	out, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if err != nil {
-		failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_create_file_failed", i18n.P{"error": err.Error()}))
-		return
-	}
-	defer out.Close()
-
-	buf := make([]byte, 1024*1024)
 	var downloaded int64
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			downloaded += int64(n)
-			if downloaded > maxRemoteImportSize {
-				failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_too_large"))
-				return
-			}
-			if _, err := out.Write(buf[:n]); err != nil {
-				failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_save_failed", i18n.P{"error": err.Error()}))
-				return
-			}
-			if downloaded%(16*1024*1024) < int64(n) {
-				if free, ok := diskAvailableBytes(filepath.Dir(destPath)); ok && free < minRemoteImportFreeSpace {
-					failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_disk_space_low"))
-					return
+	err = saveFileAtomically(siteID, basePath, destPath, func(out io.Writer) error {
+		buf := make([]byte, 1024*1024)
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				downloaded += int64(n)
+				if downloaded > maxRemoteImportSize {
+					return fmt.Errorf("%s", i18n.T(taskLang(taskID), "files.remote_import_too_large"))
 				}
+				if _, err := out.Write(buf[:n]); err != nil {
+					return fmt.Errorf("%s", i18n.T(taskLang(taskID), "files.remote_import_save_failed", i18n.P{"error": err.Error()}))
+				}
+				if downloaded%(16*1024*1024) < int64(n) {
+					if free, ok := diskAvailableBytes(filepath.Dir(destPath)); ok && free < minRemoteImportFreeSpace {
+						return fmt.Errorf("%s", i18n.T(taskLang(taskID), "files.remote_import_disk_space_low"))
+					}
+				}
+				updateRemoteImportTask(taskID, func(t *remoteImportTask) {
+					t.Downloaded = downloaded
+				})
 			}
-			updateRemoteImportTask(taskID, func(t *remoteImportTask) {
-				t.Downloaded = downloaded
-			})
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return fmt.Errorf("%s", i18n.T(taskLang(taskID), "files.remote_import_read_failed", i18n.P{"error": readErr.Error()}))
+			}
 		}
-		if readErr == io.EOF {
-			break
+		if total >= 0 && downloaded != total {
+			return io.ErrUnexpectedEOF
 		}
-		if readErr != nil {
-			failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_read_failed", i18n.P{"error": readErr.Error()}))
-			return
-		}
-	}
-	if err := out.Close(); err != nil {
-		failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_save_failed", i18n.P{"error": err.Error()}))
-		return
-	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_chmod_failed"))
-		return
-	}
-	if siteRoot != "" && systemUser != "" {
-		if err := executor.ChownSitePath(tmpPath, siteRoot, systemUser); err != nil {
-			failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_save_failed", i18n.P{"error": err.Error()}))
-			return
-		}
-	}
-	if err := checkSiteFileLockWrite(siteID, destPath, false, false); err != nil {
+		return nil
+	})
+	if err != nil {
 		failRemoteImportTask(taskID, err.Error())
 		return
 	}
-	if err := checkFileMigrationWrite(siteID); err != nil {
-		failRemoteImportTask(taskID, err.Error())
-		return
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		failRemoteImportTask(taskID, i18n.T(taskLang(taskID), "files.remote_import_rename_failed"))
-		return
-	}
-	copyOK = true
 	message := i18n.T(taskLang(taskID), "files.remote_import_completed")
 	updateRemoteImportTask(taskID, func(t *remoteImportTask) {
 		t.Status = "success"

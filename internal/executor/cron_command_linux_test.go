@@ -17,7 +17,7 @@ import (
 func TestCronCommandCancellationKillsBackgroundProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, "bash", "-c", `sleep 60 & child=$!; echo "$child"; wait "$child"`)
-	configureCronCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

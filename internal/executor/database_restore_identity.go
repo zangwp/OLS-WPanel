@@ -120,7 +120,7 @@ func prepareDatabaseImportIdentity(ctx context.Context, command databaseImportCo
 	probe.Env = databaseImportEnvironment(password)
 	probe.Stdin = strings.NewReader("SELECT CONCAT(CURRENT_USER(),CHAR(9),@@skip_grant_tables);\n")
 	probe.Stderr = io.Discard
-	configureBackupCommandCancellation(probe)
+	configureProcessGroupCancellation(probe)
 	actual, probeErr := probe.Output()
 	if probeErr != nil || strings.TrimSpace(string(actual)) != identity.User+"@localhost\t0" {
 		return failure(errors.New("isolated database authentication could not be verified"))
@@ -202,7 +202,7 @@ func databaseImportAdmin(ctx context.Context, command databaseImportCommand, cli
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = io.Discard // Failed CREATE/ALTER diagnostics may contain secrets.
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("database administration failed")
 	}

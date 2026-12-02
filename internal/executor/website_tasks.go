@@ -400,9 +400,12 @@ func executeCreateSite(task *Task) (result TaskResult) {
 	var sslExpiry *time.Time
 	sslWarning := ""
 	if payload.SSLEnabled {
-		if sslErr := os.MkdirAll(certDir, 0700); sslErr != nil {
+		if sslErr := os.MkdirAll(filepath.Dir(certDir), 0700); sslErr != nil {
+			return taskFailure("创建SSL证书父目录失败", sslErr)
+		}
+		if sslErr := os.Mkdir(certDir, 0700); sslErr != nil {
 			log.Printf("创建SSL证书目录失败: %v", sslErr)
-			return TaskResult{Success: false, Message: "创建SSL证书目录失败"}
+			return taskFailure("创建独立SSL证书目录失败", sslErr)
 		}
 		expiry, sslErr := obtainLegoCert(domain, strings.Join(payload.Aliases, "\n"), documentRoot, certDir)
 		if sslErr != nil {
@@ -573,6 +576,9 @@ func executeDeleteSite(task *Task) TaskResult {
 	}
 	// Resolve an existing migration gate before inspecting backup storage:
 	// migrating sites may not yet have a complete local configuration.
+	if _, err := inspectSiteBackupRecoveryRecords(context.Background(), site, true); err != nil {
+		return taskFailure("整理已结束的重装记录失败", err)
+	}
 	if blocked, err := HasSiteBackupArtifacts(context.Background(), site); err != nil {
 		return taskFailure("检查整站备份及恢复现场失败", err)
 	} else if blocked {
@@ -1024,6 +1030,9 @@ func executeUpdateDomains(task *Task) TaskResult {
 	// Migration and paused-state gates do not depend on backup paths. Check
 	// those first, then keep backup validation fail-closed before any changes.
 	if newDomain := strings.ToLower(strings.TrimSpace(payload.NewDomain)); newDomain != "" && newDomain != site.Domain {
+		if _, err := inspectSiteBackupRecoveryRecords(context.Background(), site, true); err != nil {
+			return taskFailure("整理已结束的重装记录失败", err)
+		}
 		if blocked, err := HasSiteBackupArtifacts(context.Background(), site); err != nil {
 			return taskFailure("检查整站备份及恢复现场失败", err)
 		} else if blocked {
@@ -1364,82 +1373,4 @@ func nilIfEmpty(s string) interface{} {
 		return nil
 	}
 	return s
-}
-
-func ReinstallWordPress(ctx context.Context, webRoot, dbName, dbUser, systemUser string, cfg *config.Config,
-	cleanDefaults, removeThemes, enableRedisCache bool) error {
-	var siteID int64
-	var fileLockEnabled bool
-	var domain, logDir, phpVersion string
-	if err := database.GetDB().QueryRowContext(ctx, `SELECT id,file_lock_enabled,domain,log_dir,COALESCE(NULLIF(php_version,''),'8.3') FROM websites WHERE web_root=? AND system_user=?`, webRoot, systemUser).Scan(&siteID, &fileLockEnabled, &domain, &logDir, &phpVersion); err != nil {
-		return fmt.Errorf("检查 AI 开发授权失败: %w", err)
-	}
-	if fileLockEnabled {
-		return errors.New("该网站已启用文件锁，请先关闭文件锁")
-	}
-	if blocked, err := database.IsAIDevelopmentAccessBlocking(ctx, database.GetDB(), siteID); err != nil {
-		return fmt.Errorf("检查 AI 开发授权失败: %w", err)
-	} else if blocked {
-		return errors.New("该网站已开启 AI 开发访问，请先关闭授权")
-	}
-	webRoot, err := managedSubpath(cfg.Paths.WWWRoot, webRoot, "网站目录")
-	if err != nil {
-		return err
-	}
-
-	tmpDir := "/tmp/wp_reinstall_" + dbName + "_" + generatePassword(8)
-	tmpWebRoot := filepath.Join(filepath.Dir(webRoot), "."+filepath.Base(webRoot)+".reinstall_"+generatePassword(8))
-	os.RemoveAll(tmpWebRoot)
-	defer os.RemoveAll(tmpWebRoot)
-
-	if err := os.MkdirAll(tmpWebRoot, 0755); err != nil {
-		return fmt.Errorf("创建临时网站目录失败: %w", err)
-	}
-	if err := deployWordPress(ctx, cfg, tmpWebRoot, tmpDir); err != nil {
-		return fmt.Errorf("WordPress 部署失败: %w", err)
-	}
-
-	// Stage the compatible plugin before replacing the site or database.
-	if err := installLiteSpeedCachePlugin(ctx, tmpWebRoot, systemUser, phpVersion); err != nil {
-		return fmt.Errorf("重装前准备 LiteSpeed Cache 失败: %w", err)
-	}
-
-	if err := dropMariaDBDatabase(dbName, dbUser, cfg); err != nil {
-		return fmt.Errorf("删除旧数据库失败: %w", err)
-	}
-
-	dbPassword := generatePassword(24)
-	if err := createMariaDBDatabase(dbName, dbUser, dbPassword, cfg); err != nil {
-		return fmt.Errorf("重建数据库失败: %w", err)
-	}
-
-	if err := generateWPConfig(tmpWebRoot, domain, dbName, dbUser, dbPassword); err != nil {
-		return fmt.Errorf("生成 wp-config.php 失败: %w", err)
-	}
-	if err := ConfigureWPLoginFailureLogging(tmpWebRoot, logDir, systemUser); err != nil {
-		return fmt.Errorf("配置 WordPress 登录防爆破审计失败: %w", err)
-	}
-
-	if _, err := executeCommand("chown", "-R", siteOwner(systemUser), tmpWebRoot); err != nil {
-		fmt.Fprintf(os.Stderr, "设置临时目录权限警告: %v\n", err)
-	}
-
-	if err := os.RemoveAll(webRoot); err != nil {
-		return fmt.Errorf("清理旧网站目录失败: %w", err)
-	}
-	if err := os.Rename(tmpWebRoot, webRoot); err != nil {
-		return fmt.Errorf("替换网站目录失败: %w", err)
-	}
-	if err := HardenSiteSensitivePermissions(filepath.Base(webRoot), webRoot, systemUser); err != nil {
-		fmt.Fprintf(os.Stderr, "设置安全权限警告: %v\n", err)
-	}
-
-	if cleanDefaults {
-		removeDefaultPlugins(webRoot)
-	}
-	if removeThemes {
-		removeUnusedThemes(webRoot)
-	}
-
-	return nil
 }

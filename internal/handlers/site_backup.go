@@ -273,13 +273,17 @@ func (h *BackupHandler) RecoverSiteBackupMaintenance(c *gin.Context) {
 		return
 	}
 	current := getWebsiteByID(site.ID)
-	if current == nil || current.Status != models.StatusActive {
+	if current == nil || (current.Status != models.StatusActive && current.Status != models.StatusPaused) {
 		c.JSON(http.StatusConflict, models.ErrorResponse("网站访问状态尚未确认，请重新核对维护记录"))
 		return
 	}
+	message := "已按维护日志恢复网站访问；请检查网站，原备份或恢复任务的结果保持不变"
+	if current.Status == models.StatusPaused {
+		message = "已按维护日志结束维护，网站仍为暂停状态"
+	}
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 		"maintenance_recovered": true,
-		"message":               "已按维护日志恢复网站访问；请检查网站，原备份或恢复任务的结果保持不变",
+		"message":               message,
 	}))
 }
 

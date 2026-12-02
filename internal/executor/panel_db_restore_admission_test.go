@@ -26,7 +26,7 @@ func TestPanelDBRestoreRejectsAdmittedWorkBeforeSnapshotOrUnit(t *testing.T) {
 	root := t.TempDir()
 	cfg := &config.Config{}
 	cfg.Panel.BackupDir, cfg.Panel.DataDir = root, root
-	if _, err := StartPanelDBRestore(cfg, "not-opened.sql"); !errors.Is(err, ErrPanelOperationsBusy) {
+	if _, err := StartPanelDBRestore(cfg, filepath.Join(root, "panel.json"), "not-opened.sql", ""); !errors.Is(err, ErrPanelOperationsBusy) {
 		t.Fatalf("restore did not reject existing task: %v", err)
 	}
 	entries, err := os.ReadDir(root)
@@ -39,9 +39,11 @@ func TestPanelDBRestoreBarrierTransfersOnlyToStartedUnit(t *testing.T) {
 	for _, fail := range []bool{true, false} {
 		t.Run(map[bool]string{true: "unit failure reopens", false: "unit owns closed barrier"}[fail], func(t *testing.T) {
 			root := t.TempDir()
-			oldLifecycle, oldDB, oldCommand := panelOperations, database.DB, panelDBRestoreCommand
+			oldLifecycle, oldDB, oldCommand, oldInactive := panelOperations, database.DB, panelDBRestoreCommand, panelDBRestoreUnitInactive
 			panelOperations = &panelOperationLifecycle{}
-			defer func() { panelOperations, database.DB, panelDBRestoreCommand = oldLifecycle, oldDB, oldCommand }()
+			defer func() {
+				panelOperations, database.DB, panelDBRestoreCommand, panelDBRestoreUnitInactive = oldLifecycle, oldDB, oldCommand, oldInactive
+			}()
 			cfg := &config.Config{}
 			cfg.Panel.BackupDir, cfg.Panel.DataDir = root, root
 			cfg.SQLite.Path = filepath.Join(root, "panel.db")
@@ -50,10 +52,15 @@ func TestPanelDBRestoreBarrierTransfersOnlyToStartedUnit(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err = db.Exec(`CREATE TABLE proof(value TEXT); INSERT INTO proof VALUES('original')`); err != nil {
+			if _, err = db.Exec(`CREATE TABLE proof(value TEXT); INSERT INTO proof VALUES('original');
+CREATE TABLE admin_users(id INTEGER); CREATE TABLE websites(id INTEGER); CREATE TABLE security_settings(id INTEGER);`); err != nil {
 				t.Fatal(err)
 			}
 			database.DB = db
+			selected, err := database.BackupDatabase(filepath.Join(root, "selected"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			program := "systemd-run"
 			if runtime.GOOS == "windows" {
 				program += ".exe"
@@ -63,10 +70,17 @@ func TestPanelDBRestoreBarrierTransfersOnlyToStartedUnit(t *testing.T) {
 			}
 			t.Setenv("PATH", root)
 			calls := 0
+			configPath := filepath.Join(root, "custom panel.json")
+			const requestID = "0123456789abcdef0123456789abcdef"
+			unitInactive := true
+			panelDBRestoreUnitInactive = func(string) bool { return unitInactive }
 			panelDBRestoreCommand = func(name string, args ...string) error {
 				calls++
 				if name != "systemd-run" {
 					t.Fatalf("unexpected command %s", name)
+				}
+				if len(args) < 4 || args[len(args)-4] != "--config" || args[len(args)-3] != configPath {
+					t.Fatalf("restore did not pass the daemon's config: %q", args)
 				}
 				if release, err := panelOperations.acquire(); !errors.Is(err, ErrPanelOperationsClosed) {
 					if release != nil {
@@ -79,7 +93,17 @@ func TestPanelDBRestoreBarrierTransfersOnlyToStartedUnit(t *testing.T) {
 				}
 				return nil
 			}
-			_, err = StartPanelDBRestore(cfg, "selected.db")
+			corrupt := filepath.Join(root, "corrupt.db")
+			if err := os.WriteFile(corrupt, []byte("invalid SQLite data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := StartPanelDBRestore(cfg, configPath, corrupt, requestID); !errors.Is(err, ErrInvalidPanelDBRestoreBackup) {
+				t.Fatalf("corrupt backup returned %v", err)
+			}
+			if calls != 0 || PanelDBRestoreStatusForUI(cfg).Status != "idle" {
+				t.Fatal("corrupt backup launched a restore or left a pending status")
+			}
+			status, err := StartPanelDBRestore(cfg, configPath, selected, requestID)
 			if fail != (err != nil) || calls != 1 {
 				t.Fatalf("start result=%v calls=%d", err, calls)
 			}
@@ -95,7 +119,67 @@ func TestPanelDBRestoreBarrierTransfersOnlyToStartedUnit(t *testing.T) {
 				}
 				t.Fatalf("started restore admitted a writer: %v", gateErr)
 			}
+			if !fail {
+				published := PanelDBRestoreStatusForUI(cfg)
+				if status.RequestID != requestID || published.RequestID != requestID || published.Status != "running" {
+					t.Fatalf("restore request tracking was not published: started=%#v observed=%#v", status, published)
+				}
+				plan := filepath.Join(root, "panel-db-restore-"+status.ID+".json")
+				id := status.ID
+				status.Status, status.DatabaseUntouched = "failed", true
+				save := func() {
+					t.Helper()
+					if err := writePanelDBRestoreJSON(PanelDBRestoreStatusPath(cfg), status); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mustBlock := func() {
+					t.Helper()
+					if err := panelOperations.updateBlocker(); !errors.Is(err, ErrPanelOperationsClosed) {
+						t.Fatal("restore barrier opened prematurely", err)
+					}
+				}
+				save()
+				mustBlock()
+				if err := os.Remove(plan); err != nil {
+					t.Fatal(err)
+				}
+				status.ID = "other"
+				save()
+				mustBlock()
+				status.ID, status.DatabaseUntouched = id, false
+				save()
+				mustBlock()
+				status.DatabaseUntouched, unitInactive = true, false
+				save()
+				mustBlock()
+				unitInactive = true
+				release, err := panelOperations.acquire()
+				if err != nil {
+					t.Fatalf("confirmed pre-replacement failure kept the daemon closed: %v", err)
+				}
+				release()
+			}
 		})
+	}
+}
+
+func TestPanelDBRestoreStatusForUIPreservesUnknownAndPreparation(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Panel.DataDir = t.TempDir()
+	if got := PanelDBRestoreStatusForUI(cfg).Status; got != "idle" {
+		t.Fatalf("missing status reported %q", got)
+	}
+	if err := os.WriteFile(PanelDBRestoreStatusPath(cfg), []byte(`{"status":"success",`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := PanelDBRestoreStatusForUI(cfg).Status; got != "unknown" {
+		t.Fatalf("unreadable status reported %q", got)
+	}
+	panelDBRestorePreparing.Store(true)
+	t.Cleanup(func() { panelDBRestorePreparing.Store(false) })
+	if got := PanelDBRestoreStatusForUI(cfg).Status; got != "preparing" {
+		t.Fatalf("staging operation reported %q", got)
 	}
 }
 

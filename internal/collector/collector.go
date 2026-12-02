@@ -55,7 +55,7 @@ func collect() {
 
 	cpu, _ := readCPUPercent()
 	memTotal, memUsed, memPercent := readMemoryStats()
-	load1, load5, load15 := readLoadAvg()
+	load1, load5, load15 := ReadLoadAvg()
 	diskRead, diskWrite := readDiskIO()
 
 	_, err := db.Exec(
@@ -143,7 +143,7 @@ func readMemoryStats() (int64, int64, float64) {
 	return total, used, percent
 }
 
-func readLoadAvg() (float64, float64, float64) {
+func ReadLoadAvg() (float64, float64, float64) {
 	data, err := os.ReadFile("/proc/loadavg")
 	if err != nil {
 		return 0, 0, 0

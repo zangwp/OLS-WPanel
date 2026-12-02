@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -510,7 +509,7 @@ func (h *BackupHandler) ClearDatabase(c *gin.Context) {
 		return
 	}
 
-	dbPass := readMariaDBPassword()
+	dbPass := config.MariaDBRootPassword()
 	if dbPass == "" {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("无法读取数据库密码"))
 		return
@@ -523,20 +522,4 @@ func (h *BackupHandler) ClearDatabase(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": "数据库已清空"}))
-}
-
-func readMariaDBPassword() string {
-	data, err := os.ReadFile("/www/ols-wpanel/config.json")
-	if err != nil {
-		return ""
-	}
-	var cfg struct {
-		MariaDB struct {
-			RootPassword string `json:"root_password"`
-		} `json:"mariadb"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil || cfg.MariaDB.RootPassword == "" {
-		return ""
-	}
-	return cfg.MariaDB.RootPassword
 }

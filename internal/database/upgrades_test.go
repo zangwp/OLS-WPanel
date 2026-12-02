@@ -1957,3 +1957,98 @@ func TestSecurityWhitelistScopeUpgrade(t *testing.T) {
 		t.Fatalf("legacy compatible group enabled = %d, want 0", enabled)
 	}
 }
+
+func TestPrepareUpgradesDefersAndRetriesHostHooks(t *testing.T) {
+	openTempDB(t)
+	if err := RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunUpgrades(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB.Exec("DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES('1.0.79')"); err != nil {
+		t.Fatal(err)
+	}
+	const version = "1.0.80"
+	old := registeredFuncs[version]
+	t.Cleanup(func() {
+		if old == nil {
+			delete(registeredFuncs, version)
+		} else {
+			registeredFuncs[version] = old
+		}
+	})
+	calls := 0
+	RegisterUpgrade(version, func() error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("host temporarily unavailable")
+		}
+		return nil
+	})
+	for i := 0; i < 2; i++ {
+		if err := PrepareUpgrades(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertDatabaseUpgradedToLatest(t)
+	var count int
+	if err := DB.QueryRow("SELECT COUNT(*) FROM pending_upgrade_hooks WHERE version=?", version).Scan(&count); err != nil || count != 1 || calls != 0 {
+		t.Fatalf("before acceptance: hooks=%d executions=%d err=%v", count, calls, err)
+	}
+	if err := RunUpgrades(); err == nil {
+		t.Fatal("expected host hook failure")
+	}
+	if err := RunUpgrades(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunUpgrades(); err != nil || calls != 2 {
+		t.Fatalf("retried completed hook: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestShortMigrationFailureReturnsSQLError(t *testing.T) {
+	openTempDB(t)
+	old := migrations
+	t.Cleanup(func() { migrations = old })
+	migrations = []string{"invalid SQL"}
+	if err := RunMigrations(); err == nil || !strings.Contains(err.Error(), "invalid SQL") {
+		t.Fatalf("missing migration diagnostic: %v", err)
+	}
+}
+
+func TestVerificationRequiresExistingPanelDatabase(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "panel.db")
+	if err := OpenVerificationDatabase(path); err == nil {
+		t.Fatal("missing database accepted")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("created a verification database: %v", err)
+	}
+	if err := Open(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB.Exec("CREATE TABLE unrelated(value TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := OpenVerificationDatabase(path); err == nil {
+		t.Fatal("unrelated SQLite database accepted")
+	}
+	if err := Open(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := OpenVerificationDatabase(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Close() })
+}

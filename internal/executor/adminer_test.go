@@ -2,14 +2,18 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,6 +165,11 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeDir, "index.php"), []byte(adminerIndexPHP), 0600); err != nil {
 		t.Fatal(err)
 	}
+	routerPath := filepath.Join(runtimeDir, "router.php")
+	if err := os.WriteFile(routerPath, adminerRouterPHP, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const proxySecret = "local-test-fixture-secret"
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -169,7 +178,7 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 	address := listener.Addr().String()
 	_ = listener.Close()
 
-	cmd := exec.Command(php, "-d", "expose_php=0", "-d", "display_errors=0", "-S", address, "-t", runtimeDir)
+	cmd := exec.Command(php, "-d", "expose_php=0", "-d", "display_errors=0", "-S", address, "-t", runtimeDir, routerPath)
 	cmd.Env = append(os.Environ(),
 		// The MySQL server here is deliberately unreachable: the login POST
 		// this test checks only writes the password into $_SESSION and
@@ -180,6 +189,7 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 		"OLS_WPANEL_ADMINER_DATABASE=testdb",
 		"OLS_WPANEL_ADMINER_SITE_ID=42",
 		"OLS_WPANEL_ADMINER_SECURE_COOKIE=0",
+		"OLS_WPANEL_ADMINER_PROXY_SECRET="+proxySecret,
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -196,6 +206,9 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 		resp, err := http.Get(backend)
 		if err == nil {
 			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("uncredentialed backend request returned %d, want 403", resp.StatusCode)
+			}
 			ready = true
 			break
 		}
@@ -216,13 +229,23 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 		},
 	}
 
-	resp, err := client.Get(backend + "/")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := strings.Repeat("a", 64)
+	req.Header.Set("X-OLS-Adminer-Nonce", nonce)
+	req.Header.Set("X-OLS-Adminer-Proxy", adminerProxyProof(proxySecret, "request:", nonce))
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("expected the forged login POST to redirect (302 Found), got %d — Adminer's CSRF token or session check most likely rejected it", resp.StatusCode)
+	}
+	if resp.Header.Get("X-OLS-Adminer-Proof") != adminerProxyProof(proxySecret, "response:", nonce) {
+		t.Fatal("Adminer backend did not authenticate the login response")
 	}
 	location := resp.Header.Get("Location")
 	if !strings.Contains(location, "username=tester") {
@@ -238,5 +261,35 @@ func TestAdminerLauncherAutoLoginSurvivesRedirect(t *testing.T) {
 	}
 	if !sawSessionCookie {
 		t.Fatal("expected an adminer_sid_<site id> session cookie to be set on the login response")
+	}
+	if runtime.GOOS == "linux" {
+		processInfo, err := os.Stat(adminerProcPath(cmd.Process.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := &adminerManager{instances: map[int]*adminerInstance{42: {cmd: cmd, processInfo: processInfo, backend: backendURL, proxySecret: proxySecret}}}
+		recorder := httptest.NewRecorder()
+		manager.ServeHTTP(42, recorder, httptest.NewRequest(http.MethodGet, "http://panel.local/adminer/42", nil))
+		if recorder.Code != http.StatusFound {
+			t.Fatalf("authenticated proxy returned HTTP %d, want 302", recorder.Code)
+		}
+		var received atomic.Bool
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			received.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer other.Close()
+		otherURL, err := url.Parse(other.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.instances[42].backend = otherURL
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		post := httptest.NewRequest(http.MethodPost, "http://panel.local/adminer/42", strings.NewReader("local test fixture"))
+		manager.ServeHTTP(42, httptest.NewRecorder(), post.WithContext(ctx))
+		if received.Load() {
+			t.Fatal("proxy sent HTTP to a socket not owned by the configured backend")
+		}
 	}
 }

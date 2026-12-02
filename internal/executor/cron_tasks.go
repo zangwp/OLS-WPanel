@@ -122,7 +122,7 @@ func boundCronOutput(value string) string {
 
 func runCronCommand(ctx context.Context, binary string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
-	configureCronCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	output := newBoundedCronOutput(cronOutputMaxBytes)
 	cmd.Stdout = output
 	cmd.Stderr = output

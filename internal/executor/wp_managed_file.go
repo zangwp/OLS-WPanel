@@ -2,17 +2,19 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/zangwp/OLS-WPanel/internal/config"
 )
 
-var lintManagedPHPFile = func(path string) error {
-	out, err := exec.Command(LSPHPBinaryPath(), "-l", path).CombinedOutput()
+var lintManagedPHPFile = func(content string) error {
+	cmd := exec.Command(LSPHPBinaryPath(), "-l")
+	cmd.Stdin = strings.NewReader(content)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("PHP 语法检查失败: %s", strings.TrimSpace(string(out)))
 	}
@@ -59,47 +61,173 @@ func managedWordPressPath(webRoot string, parts ...string) (string, error) {
 }
 
 func writeManagedPHPFile(webRoot, path string, data []byte, fallbackMode os.FileMode) error {
-	info, err := os.Lstat(path)
-	mode := fallbackMode
-	uid, gid := -1, -1
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("目标不是普通文件")
-		}
-		mode = info.Mode().Perm()
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			uid, gid = int(stat.Uid), int(stat.Gid)
-		}
-	} else if !os.IsNotExist(err) {
+	return publishManagedPHP(webRoot, path, data, fallbackMode, nil)
+}
+
+func publishManagedPHP(webRoot, path string, data []byte, mode os.FileMode, owner func(*os.File) error) error {
+	rel, err := filepath.Rel(webRoot, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return fmt.Errorf("invalid managed PHP path")
+	}
+	if _, err := managedWordPressPath(webRoot, rel); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ols-wpanel-php-*")
+	root, err := openSitePermissionRoot(webRoot)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer root.Close()
+	parent, err := root.OpenRoot(filepath.Dir(rel))
+	if err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	defer parent.Close()
+	name := filepath.Base(rel)
+	before, err := parent.Lstat(name)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		return err
-	}
-	if uid >= 0 && gid >= 0 {
-		if err := os.Chown(tmpPath, uid, gid); err != nil {
-			return err
+	if before != nil {
+		if !before.Mode().IsRegular() {
+			return fmt.Errorf("managed PHP target is not a regular file")
+		}
+		if owner == nil {
+			uid, gid, err := fileOwnerIDs(before)
+			if err != nil {
+				return err
+			}
+			owner = func(f *os.File) error { return f.Chown(uid, gid) }
+			mode = before.Mode().Perm()
 		}
 	}
-	if err := lintManagedPHPFile(tmpPath); err != nil {
+	check := func() error {
+		if _, err := managedWordPressPath(webRoot, rel); err != nil {
+			return err
+		}
+		dir, err := parent.Stat(".")
+		current, statErr := os.Lstat(filepath.Dir(path))
+		if err != nil || statErr != nil || !os.SameFile(dir, current) {
+			return fmt.Errorf("managed PHP directory changed")
+		}
+		now, err := parent.Lstat(name)
+		if before == nil && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || before == nil || !os.SameFile(before, now) || before.Size() != now.Size() || !before.ModTime().Equal(now.ModTime()) {
+			return fmt.Errorf("managed PHP target changed")
+		}
+		return nil
+	}
+	return PublishRootFile(parent, name, before != nil, func(file *os.File) error {
+		if err := lintManagedPHPFile(string(data)); err != nil {
+			return err
+		}
+		if _, err := file.Write(data); err != nil {
+			return err
+		}
+		if owner != nil {
+			if err := owner(file); err != nil {
+				return err
+			}
+		}
+		return file.Chmod(mode)
+	}, check)
+}
+
+// ensureManagedMUDirectory preserves ownership of existing directories and plugins.
+func ensureManagedMUDirectory(webRoot, systemUser string) (func(*os.File) error, error) {
+	if _, err := managedWordPressPath(webRoot, "wp-content", "mu-plugins"); err != nil {
+		return nil, err
+	}
+	root, err := openSitePermissionRoot(webRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var owner func(*os.File) error
+	if strings.TrimSpace(systemUser) != "" {
+		owner, err = SiteFileOwnership(systemUser)
+		if err != nil {
+			return nil, err
+		}
+	}
+	content, err := EnsureRootDirectory(root, "wp-content", 0755, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer content.Close()
+	mu, err := EnsureRootDirectory(content, "mu-plugins", 0755, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer mu.Close()
+	return owner, nil
+}
+
+func removeManagedPHPFile(webRoot, path string) error {
+	rel, err := filepath.Rel(webRoot, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return fmt.Errorf("invalid managed PHP path")
+	}
+	if _, err := managedWordPressPath(webRoot, rel); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	root, err := openSitePermissionRoot(webRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parent, err := root.OpenRoot(filepath.Dir(rel))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	name := filepath.Base(rel)
+	info, err := parent.Lstat(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("managed PHP target is not a file")
+	}
+	return parent.Remove(name)
+}
+
+func readManagedSnapshot(base, path string, limit int64) ([]byte, bool, error) {
+	name, err := filepath.Rel(base, path)
+	if err != nil || !filepath.IsLocal(name) || name == "." {
+		return nil, false, fmt.Errorf("invalid snapshot path")
+	}
+	root, err := openSitePermissionRoot(base)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	f, err := openSitePermissionFile(root, name, os.O_RDONLY)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil || !before.Mode().IsRegular() || before.Size() > limit {
+		return nil, false, fmt.Errorf("invalid managed snapshot")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	after, err := f.Stat()
+	if err != nil || int64(len(data)) != before.Size() || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		return nil, false, fmt.Errorf("managed snapshot changed during read")
+	}
+	return data, true, nil
 }

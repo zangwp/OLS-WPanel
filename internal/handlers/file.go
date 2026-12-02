@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -21,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -45,20 +48,16 @@ const (
 	maxPanelExtractedBytes = int64(20 * 1024 * 1024 * 1024)
 	uploadChunkSize        = int64(5 * 1024 * 1024)
 	maxUploadChunks        = 20000
+	maxUploadFileSize      = maxUploadChunks * uploadChunkSize
 	uploadSessionDirPrefix = "olswpanel-upload-"
 	uploadSessionTTL       = 24 * time.Hour
 )
 
-type multiCloser []io.Closer
+var uploadSessionLocks [64]sync.Mutex
 
-func (m multiCloser) Close() error {
-	var firstErr error
-	for i := len(m) - 1; i >= 0; i-- {
-		if err := m[i].Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+func uploadSessionLock(dir string) *sync.Mutex {
+	sum := sha256.Sum256([]byte(dir))
+	return &uploadSessionLocks[int(sum[0])%len(uploadSessionLocks)]
 }
 
 type uploadSession struct {
@@ -283,53 +282,159 @@ func checkFileMigrationWrite(siteID int) error {
 	return nil
 }
 
-func prepareUploadedFile(siteID int, basePath, path string, mode os.FileMode) error {
-	if err := os.Chmod(path, mode); err != nil {
-		return err
-	}
-	if siteID == 0 {
-		return nil
-	}
-	site := getWebsiteByID(siteID)
-	if site == nil {
-		return fmt.Errorf("网站不存在")
-	}
-	return executor.ChownSitePath(path, basePath, site.SystemUser)
-}
-
 func saveMultipartFileAtomically(file *multipart.FileHeader, siteID int, basePath, destPath string) error {
 	src, err := file.Open()
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(destPath), ".ols-wpanel-upload-*")
+	return saveFileAtomically(siteID, basePath, destPath, func(dst io.Writer) error {
+		_, err := io.Copy(dst, src)
+		return err
+	})
+}
+
+// fileMutationParent holds the destination directory while upload data is read
+// and authorization is checked. The canonical parent path also governs locks.
+type fileMutationParent struct {
+	root      *os.Root
+	dir       *os.Root
+	requested string
+	canonical string
+}
+
+var errFileMutationChanged = errors.New("文件或目录已变化，请刷新后重试")
+
+func openFileMutationParent(basePath, targetPath string) (*fileMutationParent, error) {
+	requested := filepath.Dir(targetPath)
+	canonical, err := filepath.EvalSymlinks(requested)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openManagedFileRoot(basePath)
+	if err != nil {
+		return nil, err
+	}
+	relative, err := filepath.Rel(root.Name(), canonical)
+	if err != nil || !filepath.IsLocal(relative) {
+		root.Close()
+		return nil, fmt.Errorf("路径越权")
+	}
+	dir, err := root.OpenRoot(relative)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	return &fileMutationParent{root: root, dir: dir, requested: requested, canonical: canonical}, nil
+}
+
+func openManagedFileRoot(basePath string) (*os.Root, error) {
+	base, err := filepath.EvalSymlinks(basePath)
+	if err != nil {
+		return nil, err
+	}
+	if filepath.Clean(basePath) != base {
+		return nil, fmt.Errorf("文件根目录包含符号链接")
+	}
+	baseInfo, err := os.Lstat(base)
+	if err != nil || !baseInfo.IsDir() {
+		return nil, fmt.Errorf("文件根目录不可用")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(baseInfo, opened) {
+		root.Close()
+		return nil, fmt.Errorf("文件根目录已变化")
+	}
+	return root, nil
+}
+
+func (parent *fileMutationParent) close() {
+	parent.dir.Close()
+	parent.root.Close()
+}
+
+func (parent *fileMutationParent) checkUnchanged() error {
+	opened, err := parent.dir.Stat(".")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := io.Copy(tmp, src); err != nil {
-		tmp.Close()
+	for _, path := range []string{parent.canonical, parent.requested} {
+		info, err := os.Stat(path)
+		if err != nil || !os.SameFile(opened, info) {
+			return errFileMutationChanged
+		}
+	}
+	return nil
+}
+
+func (parent *fileMutationParent) checkWrite(siteID int, name string, dir, allowExecutableCleanup bool) error {
+	if err := checkSiteFileLockWrite(siteID, filepath.Join(parent.requested, name), dir, allowExecutableCleanup); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	if parent.canonical != parent.requested {
+		return checkSiteFileLockWrite(siteID, filepath.Join(parent.canonical, name), dir, allowExecutableCleanup)
+	}
+	return nil
+}
+
+func saveFileAtomically(siteID int, basePath, destPath string, write func(io.Writer) error) error {
+	parent, err := openFileMutationParent(basePath, destPath)
+	if err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	defer parent.close()
+	owner, err := managedFileOwner(siteID)
+	if err != nil {
 		return err
 	}
-	if err := prepareUploadedFile(siteID, basePath, tmpPath, 0644); err != nil {
-		return err
+	filename := filepath.Base(destPath)
+	return publishManagedFile(parent, filename, owner, 0644, true, write, func() error {
+		if err := parent.checkWrite(siteID, filename, false, false); err != nil {
+			return err
+		}
+		return checkFileMigrationWrite(siteID)
+	})
+}
+
+type fileOwnership func(*os.File) error
+
+func managedFileOwner(siteID int) (fileOwnership, error) {
+	if siteID == 0 {
+		return nil, nil
 	}
-	if err := checkSiteFileLockWrite(siteID, destPath, false, false); err != nil {
-		return err
+	site := getWebsiteByID(siteID)
+	if site == nil || site.SystemUser == "" {
+		return nil, fmt.Errorf("网站用户不可用")
 	}
-	if err := checkFileMigrationWrite(siteID); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, destPath)
+	return executor.SiteFileOwnership(site.SystemUser)
+}
+
+func publishManagedFile(parent *fileMutationParent, name string, owner fileOwnership, mode os.FileMode, replace bool, write func(io.Writer) error, guard func() error) error {
+	return executor.PublishRootFile(parent.dir, name, replace, func(file *os.File) error {
+		if err := write(file); err != nil {
+			return err
+		}
+		if owner != nil {
+			if err := owner(file); err != nil {
+				return err
+			}
+			if parent.canonical == parent.root.Name() && name == "wp-config.php" {
+				mode = 0600
+			}
+		}
+		return file.Chmod(mode)
+	}, func() error {
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		return parent.checkUnchanged()
+	})
 }
 
 func checkTransferFileLock(srcSiteID, destSiteID int, items []fileTransferItem, move bool) error {
@@ -586,8 +691,13 @@ func cleanupExpiredUploadSessions(root string, ttl time.Duration) {
 			continue
 		}
 		dir := filepath.Join(root, entry.Name())
-		info, err := entry.Info()
+		lock := uploadSessionLock(dir)
+		if !lock.TryLock() {
+			continue
+		}
+		info, err := os.Stat(dir)
 		if err != nil {
+			lock.Unlock()
 			continue
 		}
 		lastActive := info.ModTime()
@@ -598,11 +708,13 @@ func cleanupExpiredUploadSessions(root string, ttl time.Duration) {
 			}
 		}
 		if now.Sub(lastActive) <= ttl {
+			lock.Unlock()
 			continue
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			log.Printf("清理过期上传会话失败 dir=%s: %v", dir, err)
 		}
+		lock.Unlock()
 	}
 }
 
@@ -630,10 +742,18 @@ func sanitizeUploadFilename(filename string) string {
 }
 
 func expectedUploadChunks(fileSize int64) int {
-	if fileSize == 0 {
+	if fileSize <= 0 {
 		return 0
 	}
-	return int((fileSize + uploadChunkSize - 1) / uploadChunkSize)
+	return int((fileSize-1)/uploadChunkSize + 1)
+}
+
+func (s uploadSession) validSize() bool {
+	return s.FileSize >= 0 && s.FileSize <= maxUploadFileSize && s.TotalChunks == expectedUploadChunks(s.FileSize)
+}
+
+func (s uploadSession) chunkSize(index int) int64 {
+	return min(uploadChunkSize, s.FileSize-int64(index)*uploadChunkSize)
 }
 
 func makeUploadID(s uploadSession) string {
@@ -648,7 +768,15 @@ func saveUploadSession(dir string, s uploadSession) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(uploadSessionMetaPath(dir), data, 0600)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return executor.PublishRootFile(root, "session.json", true, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	}, nil)
 }
 
 func loadUploadSession(dir string) (uploadSession, error) {
@@ -661,24 +789,29 @@ func loadUploadSession(dir string) (uploadSession, error) {
 	return s, err
 }
 
-func completedUploadChunks(dir string, totalChunks int) []int {
+func completedUploadChunks(dir string, session uploadSession) []int {
 	completed := make([]int, 0)
-	for i := 0; i < totalChunks; i++ {
-		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("chunk-%d", i))); err == nil {
+	for i := 0; i < session.TotalChunks; i++ {
+		if uploadChunkValid(dir, session, i) {
 			completed = append(completed, i)
 		}
 	}
 	return completed
 }
 
-func missingUploadChunks(dir string, totalChunks int) []int {
+func missingUploadChunks(dir string, session uploadSession) []int {
 	missing := make([]int, 0)
-	for i := 0; i < totalChunks; i++ {
-		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("chunk-%d", i))); err != nil {
+	for i := 0; i < session.TotalChunks; i++ {
+		if !uploadChunkValid(dir, session, i) {
 			missing = append(missing, i)
 		}
 	}
 	return missing
+}
+
+func uploadChunkValid(dir string, session uploadSession, index int) bool {
+	info, err := os.Lstat(filepath.Join(dir, fmt.Sprintf("chunk-%d", index)))
+	return err == nil && info.Mode().IsRegular() && info.Size() == session.chunkSize(index)
 }
 
 func (h *FileHandler) List(c *gin.Context) {
@@ -963,8 +1096,7 @@ func (h *FileHandler) UploadInit(c *gin.Context) {
 	}
 	siteID := *req.SiteID
 	filename := sanitizeUploadFilename(req.Filename)
-	expectedChunks := expectedUploadChunks(req.FileSize)
-	if filename == "" || req.FileSize < 0 || req.TotalChunks != expectedChunks || req.TotalChunks > maxUploadChunks {
+	if filename == "" || req.FileSize < 0 || req.FileSize > maxUploadFileSize || req.TotalChunks != expectedUploadChunks(req.FileSize) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数无效"))
 		return
 	}
@@ -1005,6 +1137,9 @@ func (h *FileHandler) UploadInit(c *gin.Context) {
 	}
 	uploadID := makeUploadID(session)
 	dir := uploadSessionDir(uploadID)
+	lock := uploadSessionLock(dir)
+	lock.Lock()
+	defer lock.Unlock()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		log.Printf("创建上传会话失败 dir=%s: %v", dir, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(uploadSaveErrorMessage("创建上传会话", err)))
@@ -1021,7 +1156,7 @@ func (h *FileHandler) UploadInit(c *gin.Context) {
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 		"upload_id":        uploadID,
-		"completed_chunks": completedUploadChunks(dir, req.TotalChunks),
+		"completed_chunks": completedUploadChunks(dir, session),
 	}))
 }
 
@@ -1040,12 +1175,15 @@ func (h *FileHandler) UploadChunk(c *gin.Context) {
 	}
 
 	dir := uploadSessionDir(uploadID)
+	lock := uploadSessionLock(dir)
+	lock.Lock()
+	defer lock.Unlock()
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("上传会话不存在"))
 		return
 	}
 	session, err := loadUploadSession(dir)
-	if err != nil {
+	if err != nil || !session.validSize() {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("上传会话无效"))
 		return
 	}
@@ -1059,30 +1197,43 @@ func (h *FileHandler) UploadChunk(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("请选择文件"))
 		return
 	}
-	expectedSize := uploadChunkSize
-	if chunkIdx == session.TotalChunks-1 {
-		expectedSize = session.FileSize - int64(chunkIdx)*uploadChunkSize
-	}
+	expectedSize := session.chunkSize(chunkIdx)
 	if file.Size != expectedSize {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("分片大小无效"))
 		return
 	}
 
-	chunkPath := filepath.Join(dir, fmt.Sprintf("chunk-%d", chunkIdx))
-	tmpPath := chunkPath + ".tmp"
-	if err := c.SaveUploadedFile(file, tmpPath); err != nil {
-		log.Printf("保存上传分片失败 path=%s: %v", tmpPath, err)
+	chunkName := fmt.Sprintf("chunk-%d", chunkIdx)
+	if err := publishUploadChunk(dir, chunkName, file, expectedSize); err != nil {
+		log.Printf("保存上传分片失败 dir=%s chunk=%s: %v", dir, chunkName, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse(uploadSaveErrorMessage("保存分片", err)))
-		return
-	}
-	os.Remove(chunkPath)
-	if err := os.Rename(tmpPath, chunkPath); err != nil {
-		os.Remove(tmpPath)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存分片失败"))
 		return
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"chunk_index": chunkIdx}))
+}
+
+func publishUploadChunk(dir, name string, file *multipart.FileHeader, expectedSize int64) error {
+	src, err := file.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return executor.PublishRootFile(root, name, true, func(dst *os.File) error {
+		size, err := io.Copy(dst, io.LimitReader(src, expectedSize+1))
+		if err != nil {
+			return err
+		}
+		if size != expectedSize {
+			return fmt.Errorf("uploaded chunk size changed")
+		}
+		return nil
+	}, nil)
 }
 
 func (h *FileHandler) UploadComplete(c *gin.Context) {
@@ -1102,12 +1253,15 @@ func (h *FileHandler) UploadComplete(c *gin.Context) {
 
 	uploadID := filepath.Base(req.UploadID)
 	dir := uploadSessionDir(uploadID)
+	lock := uploadSessionLock(dir)
+	lock.Lock()
+	defer lock.Unlock()
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("上传会话不存在"))
 		return
 	}
 	session, err := loadUploadSession(dir)
-	if err != nil {
+	if err != nil || !session.validSize() {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("上传会话无效"))
 		return
 	}
@@ -1142,71 +1296,74 @@ func (h *FileHandler) UploadComplete(c *gin.Context) {
 		return
 	}
 
-	if missing := missingUploadChunks(dir, session.TotalChunks); len(missing) > 0 {
+	if missing := missingUploadChunks(dir, session); len(missing) > 0 {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(fmt.Sprintf("分片 %d 缺失，请重新上传", missing[0])))
 		return
 	}
 
-	tmpDestPath := destPath + ".uploading-" + uploadID
-	dst, err := os.OpenFile(tmpDestPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	err = saveFileAtomically(session.SiteID, basePath, destPath, func(dst io.Writer) error {
+		return mergeUploadChunks(dir, session, dst)
+	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse(uploadSaveErrorMessage("创建文件", err)))
-		return
-	}
-	copyOK := false
-	defer func() {
-		dst.Close()
-		if !copyOK {
-			os.Remove(tmpDestPath)
-		}
-	}()
-
-	for i := 0; i < session.TotalChunks; i++ {
-		chunkPath := filepath.Join(dir, fmt.Sprintf("chunk-%d", i))
-		src, err := os.Open(chunkPath)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse(fmt.Sprintf("分片 %d 缺失，请重新上传", i)))
+		if isFileLockWriteError(err) {
+			respondFileWriteError(c, err)
 			return
 		}
-		if _, err := io.Copy(dst, src); err != nil {
-			src.Close()
-			log.Printf("合并上传分片失败 dest=%s chunk=%s: %v", tmpDestPath, chunkPath, err)
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse(uploadSaveErrorMessage("合并分片", err)))
-			return
-		}
-		if err := src.Close(); err != nil {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取上传分片失败"))
-			return
-		}
-	}
-	if err := dst.Sync(); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存文件失败"))
+		log.Printf("合并上传分片失败 dest=%s: %v", destPath, err)
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse(uploadSaveErrorMessage("保存文件", err)))
 		return
 	}
-	if err := dst.Close(); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存文件失败"))
-		return
-	}
-
-	if err := prepareUploadedFile(session.SiteID, basePath, tmpDestPath, 0644); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("设置文件权限失败"))
-		return
-	}
-	if err := checkSiteFileLockWrite(session.SiteID, destPath, false, false); err != nil {
-		respondFileWriteError(c, err)
-		return
-	}
-	if err := checkFileMigrationWrite(session.SiteID); err != nil {
-		c.JSON(http.StatusConflict, models.ErrorResponse(err.Error()))
-		return
-	}
-	if err := os.Rename(tmpDestPath, destPath); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("保存文件失败"))
-		return
-	}
-	copyOK = true
 	os.RemoveAll(dir)
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": "上传完成"}))
+}
+
+func mergeUploadChunks(dir string, session uploadSession, dst io.Writer) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var total int64
+	for index := 0; index < session.TotalChunks; index++ {
+		name := fmt.Sprintf("chunk-%d", index)
+		expected := session.chunkSize(index)
+		src, err := openRootRegularFile(root, name)
+		if err != nil {
+			return fmt.Errorf("读取分片 %d 失败: %w", index, err)
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(src, expected+1))
+		if err := errors.Join(copyErr, src.Close()); err != nil {
+			return fmt.Errorf("合并分片 %d 失败: %w", index, err)
+		}
+		if n != expected {
+			return fmt.Errorf("分片 %d 大小不符，请重新上传", index)
+		}
+		total += n
+	}
+	if total != session.FileSize {
+		return fmt.Errorf("上传文件大小不符，请重新上传")
+	}
+	return nil
+}
+
+func openRootRegularFile(root *os.Root, name string) (*os.File, error) {
+	info, err := root.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("不是普通文件")
+	}
+	file, err := root.OpenFile(name, regularFileReadFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		file.Close()
+		return nil, errFileMutationChanged
+	}
+	return file, nil
 }
 
 func (h *FileHandler) Download(c *gin.Context) {
@@ -1231,13 +1388,31 @@ func (h *FileHandler) Download(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
 		return
 	}
-	info, err := os.Stat(fullPath)
-	if err != nil || info.IsDir() {
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("文件不存在"))
 		return
 	}
-
-	c.FileAttachment(fullPath, filepath.Base(fullPath))
+	defer root.Close()
+	name, err := filepath.Rel(basePath, fullPath)
+	if err != nil || !filepath.IsLocal(name) {
+		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
+		return
+	}
+	file, err := openRootRegularFile(root, name)
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("文件不存在"))
+		return
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("文件不存在"))
+		return
+	}
+	filename := filepath.Base(name)
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	http.ServeContent(c.Writer, c.Request, filename, opened.ModTime(), file)
 }
 
 func (h *FileHandler) Delete(c *gin.Context) {
@@ -1266,7 +1441,18 @@ func (h *FileHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("不能删除根目录"))
 		return
 	}
-	info, err := os.Stat(fullPath)
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
+		return
+	}
+	defer root.Close()
+	name, err := filepath.Rel(basePath, fullPath)
+	if err != nil || !filepath.IsLocal(name) || name == "." {
+		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
+		return
+	}
+	info, err := root.Stat(name)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
 		return
@@ -1282,13 +1468,13 @@ func (h *FileHandler) Delete(c *gin.Context) {
 	}
 
 	if info.IsDir() {
-		if err := os.RemoveAll(fullPath); err != nil {
+		if err := root.RemoveAll(name); err != nil {
 			log.Printf("删除失败 path=%s: %v", fullPath, err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除失败"))
 			return
 		}
 	} else {
-		if err := os.Remove(fullPath); err != nil {
+		if err := root.Remove(name); err != nil {
 			log.Printf("删除失败 path=%s: %v", fullPath, err)
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("删除失败"))
 			return
@@ -1328,28 +1514,8 @@ func (h *FileHandler) Rename(c *gin.Context) {
 		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
 		return
 	}
-	info, err := os.Stat(oldFull)
-	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
-		return
-	}
-	if err := checkSiteFileLockWrite(req.SiteID, oldFull, info.IsDir(), true); err != nil {
-		respondFileWriteError(c, err)
-		return
-	}
-	if err := checkSiteFileLockWrite(req.SiteID, newFull, info.IsDir(), false); err != nil {
-		respondFileWriteError(c, err)
-		return
-	}
 	if isSamePath(oldFull, newFull) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("新名称与原名称相同"))
-		return
-	}
-	if _, err := os.Lstat(newFull); err == nil {
-		c.JSON(http.StatusConflict, models.ErrorResponse("同名文件或目录已存在"))
-		return
-	} else if !os.IsNotExist(err) {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("检查目标名称失败"))
 		return
 	}
 	lease, admitted := beginFileMutation(c, fileMutationTarget{ID: req.SiteID, Root: basePath})
@@ -1357,24 +1523,22 @@ func (h *FileHandler) Rename(c *gin.Context) {
 		return
 	}
 	defer lease.Close()
-	// The lock may have waited behind a backup or permission transition.
-	// Recheck both protected paths before making the actual rename.
-	if err := checkSiteFileLockWrite(req.SiteID, oldFull, info.IsDir(), true); err != nil {
+	err = renameSitePath(req.SiteID, basePath, oldFull, newFull, false)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		c.JSON(http.StatusNotFound, models.ErrorResponse("路径不存在"))
+	case isFileLockWriteError(err):
 		respondFileWriteError(c, err)
-		return
-	}
-	if err := checkSiteFileLockWrite(req.SiteID, newFull, info.IsDir(), false); err != nil {
-		respondFileWriteError(c, err)
-		return
-	}
-
-	if err := os.Rename(oldFull, newFull); err != nil {
+	case errors.Is(err, errFileMutationChanged):
+		c.JSON(http.StatusConflict, models.ErrorResponse(err.Error()))
+	case errors.Is(err, os.ErrExist):
+		c.JSON(http.StatusConflict, models.ErrorResponse("同名文件或目录已存在"))
+	case err != nil:
 		log.Printf("重命名失败 old=%s new=%s: %v", oldFull, newFull, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("重命名失败"))
-		return
+	default:
+		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": "重命名成功"}))
 	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": "重命名成功"}))
 }
 
 func (h *FileHandler) Permissions(c *gin.Context) {
@@ -1476,7 +1640,7 @@ func (h *FileHandler) BatchCompress(c *gin.Context) {
 		}
 		sources = append(sources, fullPath)
 	}
-	if err := writeZIPArchive(c.Request.Context(), zipPath, basePath, basePath, sources); err != nil {
+	if err := writeZIPArchive(c.Request.Context(), req.SiteID, zipPath, basePath, basePath, sources); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("压缩失败: "+err.Error()))
 		return
 	}
@@ -1529,7 +1693,7 @@ func (h *FileHandler) Compress(c *gin.Context) {
 		return
 	}
 	baseDir := filepath.Dir(fullPath)
-	if err := writeZIPArchive(c.Request.Context(), zipPath, basePath, baseDir, []string{fullPath}); err != nil {
+	if err := writeZIPArchive(c.Request.Context(), siteID, zipPath, basePath, baseDir, []string{fullPath}); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("压缩失败: "+err.Error()))
 		return
 	}
@@ -1537,111 +1701,98 @@ func (h *FileHandler) Compress(c *gin.Context) {
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": fmt.Sprintf("已压缩为 %s", zipName)}))
 }
 
-func writeZIPArchive(ctx context.Context, targetPath, managedRoot, nameRoot string, sources []string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".ols-wpanel-zip-*")
+func writeZIPArchive(ctx context.Context, siteID int, targetPath, managedRoot, nameRoot string, sources []string) error {
+	root, err := openManagedFileRoot(managedRoot)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	w := zip.NewWriter(tmp)
-	count := 0
-	var total int64
-	add := func(path string, info os.FileInfo) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !isPathWithin(managedRoot, path) {
-			return fmt.Errorf("路径越权: %s", path)
-		}
-		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
-			return fmt.Errorf("不支持的文件类型: %s", path)
-		}
-		count++
-		if count > maxArchiveEntries {
-			return fmt.Errorf("文件数量超过在线压缩上限 %d", maxArchiveEntries)
-		}
-		if !info.IsDir() {
-			if info.Size() < 0 || total > maxPanelArchiveBytes-info.Size() {
-				return fmt.Errorf("源文件总大小超过在线压缩上限 %s", formatFileSize(maxPanelArchiveBytes))
-			}
-			total += info.Size()
-		}
-		rel, err := filepath.Rel(nameRoot, path)
-		if err != nil {
-			return err
-		}
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		header.Name = filepath.ToSlash(rel)
-		header.Method = zip.Deflate
-		if info.IsDir() {
-			header.Name += "/"
-			_, err = w.CreateHeader(header)
-			return err
-		}
-		writer, err := w.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-		src, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(writer, src)
-		closeErr := src.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
+	defer root.Close()
+	target, err := resolvedFilePathWithin(root, targetPath)
+	if err != nil {
+		return err
 	}
-	for _, source := range sources {
-		info, err := os.Lstat(source)
-		if err != nil {
-			w.Close()
-			tmp.Close()
-			return err
-		}
-		if info.IsDir() {
-			err = filepath.Walk(source, func(path string, info os.FileInfo, walkErr error) error {
+	return saveFileAtomically(siteID, managedRoot, targetPath, func(out io.Writer) error {
+		w := zip.NewWriter(out)
+		count := 0
+		var total int64
+		for _, source := range sources {
+			sourceName, err := filepath.Rel(managedRoot, source)
+			if err != nil || !filepath.IsLocal(sourceName) {
+				return fmt.Errorf("invalid archive source")
+			}
+			canonical, err := resolvedFilePathWithin(root, source)
+			if err != nil {
+				return err
+			}
+			if overlap, err := filepath.Rel(canonical, target); err == nil && filepath.IsLocal(overlap) {
+				return fmt.Errorf("archive destination must be outside the sources")
+			}
+			err = fs.WalkDir(root.FS(), filepath.ToSlash(sourceName), func(name string, entry fs.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					return walkErr
 				}
-				return add(path, info)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if !info.IsDir() && !info.Mode().IsRegular() {
+					return fmt.Errorf("unsupported archive entry: %s", name)
+				}
+				count++
+				if count > maxArchiveEntries {
+					return fmt.Errorf("文件数量超过在线压缩上限 %d", maxArchiveEntries)
+				}
+				if !info.IsDir() {
+					if info.Size() < 0 || total > maxPanelArchiveBytes-info.Size() {
+						return fmt.Errorf("源文件总大小超过在线压缩上限 %s", formatFileSize(maxPanelArchiveBytes))
+					}
+					total += info.Size()
+				}
+				archiveName, err := filepath.Rel(nameRoot, filepath.Join(managedRoot, filepath.FromSlash(name)))
+				if err != nil || !filepath.IsLocal(archiveName) {
+					return fmt.Errorf("invalid archive entry")
+				}
+				header, err := zip.FileInfoHeader(info)
+				if err != nil {
+					return err
+				}
+				header.Name = filepath.ToSlash(archiveName)
+				header.Method = zip.Deflate
+				if info.IsDir() {
+					header.Name += "/"
+				}
+				writer, err := w.CreateHeader(header)
+				if err != nil || info.IsDir() {
+					return err
+				}
+				src, err := openRootRegularFile(root, filepath.FromSlash(name))
+				if err != nil {
+					return err
+				}
+				defer src.Close()
+				opened, err := src.Stat()
+				if err != nil || !sameTransferEntry(info, opened) {
+					return errFileMutationChanged
+				}
+				n, err := io.Copy(writer, io.LimitReader(src, info.Size()+1))
+				if err != nil {
+					return err
+				}
+				after, err := src.Stat()
+				if err != nil || n != info.Size() || !sameTransferEntry(opened, after) {
+					return errFileMutationChanged
+				}
+				return ctx.Err()
 			})
-		} else {
-			err = add(source, info)
+			if err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			w.Close()
-			tmp.Close()
-			return err
-		}
-	}
-	if err := w.Close(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		return err
-	}
-	verify, err := zip.OpenReader(tmpPath)
-	if err != nil {
-		return err
-	}
-	if err := verify.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, targetPath)
+		return w.Close()
+	})
 }
 
 func archiveFormat(path string) string {
@@ -1728,8 +1879,8 @@ func validateExpandedArchiveSize(destDir string, total int64) error {
 	return nil
 }
 
-func tarExpandedSize(archivePath, format string) (int64, error) {
-	tr, closer, err := openTarReader(archivePath, format)
+func tarExpandedSize(src io.Reader, archivePath, format string) (int64, error) {
+	tr, closer, err := openTarReader(src, format)
 	if err != nil {
 		return 0, err
 	}
@@ -1755,28 +1906,63 @@ func tarExpandedSize(archivePath, format string) (int64, error) {
 	}
 }
 
-func extractFileAtomically(target string, src io.Reader) error {
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".ols-wpanel-extract-*")
+func extractFileAtomically(basePath, target string, owner fileOwnership, overwrite bool, lockSite *models.Website, src io.Reader) error {
+	parent, err := openFileMutationParent(basePath, target)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := io.Copy(tmp, src); err != nil {
-		tmp.Close()
+	defer parent.close()
+	name := filepath.Base(target)
+	return publishManagedFile(parent, name, owner, 0644, overwrite, func(dst io.Writer) error {
+		_, err := io.Copy(dst, src)
+		return err
+	}, func() error {
+		return checkFileLockWrite(lockSite, filepath.Join(parent.canonical, name), false, false)
+	})
+}
+
+func mkdirManagedPath(basePath, target string, mode os.FileMode, owner fileOwnership) error {
+	root, err := openManagedFileRoot(basePath)
+	if err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	defer root.Close()
+	name, err := resolvedFilePathWithin(root, target)
+	if err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if name == "." {
+		return nil
 	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		return err
+	parent := root
+	defer func() {
+		if parent != root {
+			parent.Close()
+		}
+	}()
+	for _, component := range strings.Split(name, string(filepath.Separator)) {
+		child, err := executor.EnsureRootDirectory(parent, component, mode, owner)
+		if err != nil {
+			return err
+		}
+		if parent != root {
+			parent.Close()
+		}
+		parent = child
 	}
-	return os.Rename(tmpPath, target)
+	return nil
+}
+
+func resolvedFilePathWithin(root *os.Root, target string) (string, error) {
+	canonical, err := resolvePathForAccess(target)
+	if err != nil {
+		return "", err
+	}
+	name, err := filepath.Rel(root.Name(), canonical)
+	if err != nil || !filepath.IsLocal(name) {
+		return "", fmt.Errorf("路径越权")
+	}
+	return name, nil
 }
 
 func extractionFailure(err error, completed int) error {
@@ -1786,26 +1972,19 @@ func extractionFailure(err error, completed int) error {
 	return fmt.Errorf("解压在完成 %d 个条目后失败，目标目录可能已有部分变化: %w", completed, err)
 }
 
-func openTarReader(path, format string) (*tar.Reader, io.Closer, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-
+func openTarReader(src io.Reader, format string) (*tar.Reader, io.Closer, error) {
 	switch format {
 	case "tar":
-		return tar.NewReader(file), multiCloser{file}, nil
+		return tar.NewReader(src), io.NopCloser(src), nil
 	case "tar.gz":
-		gz, err := gzip.NewReader(file)
+		gz, err := gzip.NewReader(src)
 		if err != nil {
-			file.Close()
 			return nil, nil, err
 		}
-		return tar.NewReader(gz), multiCloser{file, gz}, nil
+		return tar.NewReader(gz), gz, nil
 	case "tar.bz2":
-		return tar.NewReader(bzip2.NewReader(file)), multiCloser{file}, nil
+		return tar.NewReader(bzip2.NewReader(src)), io.NopCloser(src), nil
 	default:
-		file.Close()
 		return nil, nil, fmt.Errorf("unsupported archive format")
 	}
 }
@@ -1831,8 +2010,8 @@ func tarTargetForHeader(basePath, destDir string, hdr *tar.Header) (string, bool
 	return target, false, nil
 }
 
-func checkTarArchive(archivePath, format, basePath, destDir string, overwrite bool, lockSite *models.Website) ([]string, error) {
-	tr, closer, err := openTarReader(archivePath, format)
+func checkTarArchive(src io.Reader, archivePath, format, basePath, destDir string, overwrite bool, lockSite *models.Website) ([]string, error) {
+	tr, closer, err := openTarReader(src, format)
 	if err != nil {
 		return nil, err
 	}
@@ -1873,8 +2052,8 @@ func checkTarArchive(archivePath, format, basePath, destDir string, overwrite bo
 	return conflicts, nil
 }
 
-func extractTarArchive(archivePath, format, basePath, destDir string, lockSite *models.Website) error {
-	tr, closer, err := openTarReader(archivePath, format)
+func extractTarArchive(src io.Reader, archivePath, format, basePath, destDir string, owner fileOwnership, overwrite bool, lockSite *models.Website) error {
+	tr, closer, err := openTarReader(src, format)
 	if err != nil {
 		return err
 	}
@@ -1882,6 +2061,7 @@ func extractTarArchive(archivePath, format, basePath, destDir string, lockSite *
 
 	count := 0
 	completed := 0
+	var extractedSize int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -1907,18 +2087,22 @@ func extractTarArchive(archivePath, format, basePath, destDir string, lockSite *
 		}
 
 		if hdr.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(target, 0755); err != nil {
+			if err := mkdirManagedPath(basePath, target, 0755, owner); err != nil {
 				return extractionFailure(fmt.Errorf("创建目录失败: %s", hdr.Name), completed)
 			}
 			completed++
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		if hdr.Size < 0 || hdr.Size > maxPanelExtractedBytes-extractedSize {
+			return extractionFailure(fmt.Errorf("解压后文件总大小超过面板在线解压上限 %s", formatFileSize(maxPanelExtractedBytes)), completed)
+		}
+		extractedSize += hdr.Size
+		if err := mkdirManagedPath(basePath, filepath.Dir(target), 0755, owner); err != nil {
 			return extractionFailure(fmt.Errorf("创建目录失败: %s", hdr.Name), completed)
 		}
-		if err := extractFileAtomically(target, tr); err != nil {
-			return extractionFailure(fmt.Errorf("写入文件失败: %s", hdr.Name), completed)
+		if err := extractFileAtomically(basePath, target, owner, overwrite, lockSite, tr); err != nil {
+			return extractionFailure(fmt.Errorf("写入文件失败 %s: %w", hdr.Name, err), completed)
 		}
 		completed++
 	}
@@ -1985,7 +2169,24 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 		return
 	}
 
-	info, err := os.Stat(fullPath)
+	root, err := openManagedFileRoot(basePath)
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("压缩文件不存在"))
+		return
+	}
+	defer root.Close()
+	archiveName, err := resolvedFilePathWithin(root, fullPath)
+	if err != nil {
+		c.JSON(http.StatusForbidden, models.ErrorResponse("路径越权"))
+		return
+	}
+	archive, err := openRootRegularFile(root, archiveName)
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse("压缩文件不存在"))
+		return
+	}
+	defer archive.Close()
+	info, err := archive.Stat()
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("压缩文件不存在"))
 		return
@@ -2003,6 +2204,11 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 	}
 	defer lease.Close()
 	lockSite := fileLockSite(siteID)
+	owner, err := managedFileOwner(siteID)
+	if err != nil {
+		respondFileWriteError(c, err)
+		return
+	}
 	if siteID != 0 {
 		if err := checkFileMigrationWrite(siteID); err != nil {
 			c.JSON(http.StatusConflict, models.ErrorResponse(err.Error()))
@@ -2011,7 +2217,10 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 	}
 
 	if format != "zip" {
-		total, err := tarExpandedSize(fullPath, format)
+		archiveReader := func() *io.SectionReader {
+			return io.NewSectionReader(archive, 0, info.Size())
+		}
+		total, err := tarExpandedSize(archiveReader(), fullPath, format)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 			return
@@ -2020,7 +2229,7 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, models.ErrorResponse(err.Error()))
 			return
 		}
-		conflicts, err := checkTarArchive(fullPath, format, basePath, destDir, overwrite, lockSite)
+		conflicts, err := checkTarArchive(archiveReader(), fullPath, format, basePath, destDir, overwrite, lockSite)
 		if err != nil {
 			if isFileLockWriteError(err) {
 				c.JSON(http.StatusLocked, models.ErrorResponse(err.Error()))
@@ -2033,7 +2242,7 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "以下文件已存在，确认覆盖？", "conflicts": conflicts})
 			return
 		}
-		if err := extractTarArchive(fullPath, format, basePath, destDir, lockSite); err != nil {
+		if err := extractTarArchive(archiveReader(), fullPath, format, basePath, destDir, owner, overwrite, lockSite); err != nil {
 			respondFileWriteError(c, err)
 			return
 		}
@@ -2041,13 +2250,11 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 		return
 	}
 
-	r, err := zip.OpenReader(fullPath)
+	r, err := zip.NewReader(archive, info.Size())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("打开压缩文件失败"))
 		return
 	}
-	defer r.Close()
-
 	var conflicts []string
 	if len(r.File) > maxArchiveEntries {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse(tooManyEntriesArchiveMessage(fullPath, format, len(r.File))))
@@ -2104,7 +2311,7 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 		}
 
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0755); err != nil {
+			if err := mkdirManagedPath(basePath, target, 0755, owner); err != nil {
 				c.JSON(http.StatusInternalServerError, models.ErrorResponse(extractionFailure(fmt.Errorf("创建目录失败: %s", name), completed).Error()))
 				return
 			}
@@ -2112,7 +2319,7 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		if err := mkdirManagedPath(basePath, filepath.Dir(target), 0755, owner); err != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse(extractionFailure(fmt.Errorf("创建目录失败: %s", name), completed).Error()))
 			return
 		}
@@ -2121,7 +2328,7 @@ func (h *FileHandler) Decompress(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse("读取压缩包文件失败: "+name))
 			return
 		}
-		writeErr := extractFileAtomically(target, src)
+		writeErr := extractFileAtomically(basePath, target, owner, overwrite, lockSite, src)
 		_ = src.Close()
 		if writeErr != nil {
 			c.JSON(http.StatusInternalServerError, models.ErrorResponse(extractionFailure(fmt.Errorf("写入文件失败 %s: %w", name, writeErr), completed).Error()))
@@ -2183,10 +2390,12 @@ func resolveTransferRequest(req fileTransferRequest) (int, string, string, strin
 			}
 			return 0, "", "", "", "", nil, nil, err
 		}
+		item := fileTransferItem{name: cleanName, src: src, dest: dest}
 		if _, err := os.Stat(dest); err == nil {
 			switch conflictPolicy {
 			case fileConflictPolicyOverwrite:
-				items = append(items, fileTransferItem{name: cleanName, src: src, dest: dest, conflict: true})
+				item.conflict = true
+				items = append(items, item)
 			case fileConflictPolicySkip:
 				skipped = append(skipped, cleanName)
 			default:
@@ -2196,7 +2405,7 @@ func resolveTransferRequest(req fileTransferRequest) (int, string, string, strin
 		} else if !os.IsNotExist(err) {
 			return 0, "", "", "", "", nil, nil, err
 		}
-		items = append(items, fileTransferItem{name: cleanName, src: src, dest: dest})
+		items = append(items, item)
 	}
 	if len(conflicts) > 0 {
 		return 0, "", "", "", "", nil, nil, newFileTransferConflictError(conflicts)
@@ -2204,77 +2413,111 @@ func resolveTransferRequest(req fileTransferRequest) (int, string, string, strin
 	return destSiteID, srcBase, destBase, srcDir, destDir, items, skipped, nil
 }
 
-func chownTransferredPath(destSiteID int, dest string) error {
-	if destSiteID == 0 {
-		return nil
-	}
-	site := getWebsiteByID(destSiteID)
-	if site == nil {
-		return fmt.Errorf("目标网站不存在")
-	}
-	return executor.ChownSitePath(dest, site.WebRoot, site.SystemUser, fileCopyWriteGuard(destSiteID))
-}
-
-func removeFileOrDir(path string) error {
-	info, err := os.Stat(path)
+func removeFileOrDir(base, path string, guard func(*fileMutationParent, string, os.FileInfo) error) error {
+	parent, err := openFileMutationParent(base, path)
 	if err != nil {
 		return err
+	}
+	defer parent.close()
+	name := filepath.Base(path)
+	info, err := parent.dir.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if guard != nil {
+		if err := guard(parent, name, info); err != nil {
+			return err
+		}
+	}
+	if err := parent.checkUnchanged(); err != nil {
+		return err
+	}
+	current, err := parent.dir.Lstat(name)
+	if err != nil || !sameTransferEntry(info, current) {
+		return errFileMutationChanged
 	}
 	if info.IsDir() {
-		return os.RemoveAll(path)
+		return parent.dir.RemoveAll(name)
 	}
-	return os.Remove(path)
+	return parent.dir.Remove(name)
 }
 
-// Copying and repairing destination permissions may outlive the source window.
-// Recheck the source immediately before deleting each transferred item.
-func removeTransferredSource(siteID int, path string) error {
-	info, err := os.Stat(path)
+func sameTransferEntry(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime()) && sameFileChangeTime(before, after)
+}
+
+func renameSitePath(siteID int, base, src, dest string, overwrite bool) error {
+	if isSamePath(src, dest) || isPathWithin(src, dest) || isPathWithin(dest, src) {
+		return fmt.Errorf("源与目标路径重叠")
+	}
+	source, err := openFileMutationParent(base, src)
 	if err != nil {
 		return err
 	}
-	if err := checkSiteFileLockWrite(siteID, path, info.IsDir(), true); err != nil {
-		return err
+	defer source.close()
+	target := source
+	if filepath.Dir(src) != filepath.Dir(dest) {
+		target, err = openFileMutationParent(base, dest)
+		if err != nil {
+			return err
+		}
+		defer target.close()
 	}
-	return removeFileOrDir(path)
-}
-
-func renameTransferredPath(siteID int, src, dest string) error {
-	info, err := os.Stat(src)
+	sourceName, destName := filepath.Base(src), filepath.Base(dest)
+	info, err := source.dir.Lstat(sourceName)
 	if err != nil {
 		return err
 	}
-	if err := checkSiteFileLockWrite(siteID, src, info.IsDir(), true); err != nil {
+	if err := source.checkWrite(siteID, sourceName, info.IsDir(), true); err != nil {
 		return err
 	}
-	if err := checkSiteFileLockWrite(siteID, dest, info.IsDir(), false); err != nil {
+	if err := target.checkWrite(siteID, destName, info.IsDir(), false); err != nil {
 		return err
 	}
-	return os.Rename(src, dest)
-}
-
-func cleanupTransferredItems(items []fileTransferItem) []string {
-	failed := []string{}
-	for _, item := range items {
-		if item.conflict {
-			continue
-		}
-		if err := removeFileOrDir(item.dest); err != nil && !os.IsNotExist(err) {
-			log.Printf("跨站操作清理目标失败 dest=%s: %v", item.dest, err)
-			failed = append(failed, item.name)
+	if err := source.checkUnchanged(); err != nil {
+		return err
+	}
+	if target != source {
+		if err := target.checkUnchanged(); err != nil {
+			return err
 		}
 	}
-	return failed
-}
-
-func joinItemNames(items []string) string {
-	if len(items) == 0 {
-		return ""
+	current, err := source.dir.Lstat(sourceName)
+	if err != nil || !os.SameFile(info, current) {
+		return errFileMutationChanged
 	}
-	if len(items) > 5 {
-		return strings.Join(items[:5], "、") + fmt.Sprintf(" 等 %d 个项目", len(items))
+	targetInfo, err := target.dir.Lstat(destName)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return strings.Join(items, "、")
+	if targetInfo != nil && os.SameFile(info, targetInfo) {
+		return errFileMutationChanged
+	}
+	if destName == "wp-config.php" && target.canonical == target.root.Name() && siteID != 0 && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
+		return fmt.Errorf("请先收紧源配置文件权限，再移至网站根目录")
+	}
+	if overwrite && targetInfo != nil && info.IsDir() && targetInfo.IsDir() {
+		entries, err := fs.ReadDir(source.dir.FS(), sourceName)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := renameSitePath(siteID, base, filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name()), true); err != nil {
+				return err
+			}
+		}
+		if err := source.checkUnchanged(); err != nil {
+			return err
+		}
+		if err := source.checkWrite(siteID, sourceName, true, true); err != nil {
+			return err
+		}
+		return executor.RemoveMergedDirectory(source.dir, sourceName, info)
+	}
+	if overwrite && targetInfo != nil && (info.IsDir() != targetInfo.IsDir()) {
+		return fmt.Errorf("源和目标文件类型不匹配")
+	}
+	return executor.RenameRootedEntry(source.dir, sourceName, target.dir, destName, overwrite && targetInfo != nil)
 }
 
 func transferSuccessMessage(action string, processed int, skipped []string) string {
@@ -2314,86 +2557,37 @@ func (h *FileHandler) Move(c *gin.Context) {
 	}
 
 	if req.SiteID == destSiteID {
-		for _, item := range items {
-			if item.conflict {
-				if err := copyFileOrDirWithOverwrite(srcBase, destBase, item.src, item.dest, true, fileCopyWriteGuard(destSiteID)); err != nil {
-					log.Printf("移动覆盖失败 src=%s dest=%s: %v", item.src, item.dest, err)
-					c.JSON(http.StatusInternalServerError, models.ErrorResponse("移动失败"))
-					return
+		for i, item := range items {
+			if err := renameSitePath(req.SiteID, srcBase, item.src, item.dest, item.conflict); err != nil {
+				log.Printf("移动失败 src=%s dest=%s: %v", item.src, item.dest, err)
+				status := http.StatusConflict
+				if isFileLockWriteError(err) {
+					status = http.StatusLocked
 				}
-				if err := removeTransferredSource(req.SiteID, item.src); err != nil {
-					log.Printf("移动覆盖后删除源失败 src=%s: %v", item.src, err)
-					status := http.StatusInternalServerError
-					message := "移动未完全完成：目标已更新，但源文件未能删除: " + item.name
-					if isFileLockWriteError(err) {
-						status = http.StatusLocked
-						message += "；" + err.Error()
-					}
-					c.JSON(status, models.ErrorResponse(message))
-					return
-				}
-			} else {
-				if err := renameTransferredPath(req.SiteID, item.src, item.dest); err != nil {
-					log.Printf("移动失败 src=%s dest=%s: %v", item.src, item.dest, err)
-					if isFileLockWriteError(err) {
-						respondFileWriteError(c, err)
-					} else {
-						c.JSON(http.StatusInternalServerError, models.ErrorResponse("移动失败"))
-					}
-					return
-				}
+				c.JSON(status, models.ErrorResponse(fmt.Sprintf("移动中断，已完成 %d 项。请核对 %s 的源和目标：%v", i, item.name, err)))
+				return
 			}
 		}
 		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": transferSuccessMessage("移动", len(items), skipped)}))
 		return
 	}
-
-	copied := []fileTransferItem{}
-	for _, item := range items {
-		if err := copyFileOrDirWithOverwrite(srcBase, destBase, item.src, item.dest, item.conflict, fileCopyWriteGuard(destSiteID)); err != nil {
-			cleanupFailed := cleanupTransferredItems(copied)
-			log.Printf("跨站移动复制失败 src=%s dest=%s: %v", item.src, item.dest, err)
-			msg := "移动失败"
-			if len(cleanupFailed) > 0 {
-				msg += "，且目标清理失败: " + joinItemNames(cleanupFailed)
-			}
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse(msg))
-			return
-		}
-		copied = append(copied, item)
-		if err := chownTransferredPath(destSiteID, item.dest); err != nil {
-			cleanupFailed := cleanupTransferredItems(copied)
-			log.Printf("跨站移动权限修复失败 dest=%s: %v", item.dest, err)
-			msg := "目标权限修复失败"
-			if len(cleanupFailed) > 0 {
-				msg += "，且目标清理失败: " + joinItemNames(cleanupFailed)
-			}
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse(msg))
-			return
-		}
-	}
-
-	deleteFailed := []string{}
-	deleteLockBlocked := false
-	for _, item := range items {
-		if err := removeTransferredSource(req.SiteID, item.src); err != nil {
-			log.Printf("跨站移动删除源失败 src=%s: %v", item.src, err)
-			deleteFailed = append(deleteFailed, item.name)
-			deleteLockBlocked = deleteLockBlocked || isFileLockWriteError(err)
-		}
-	}
-	if len(deleteFailed) > 0 {
-		status := http.StatusInternalServerError
-		message := "移动未完全完成：目标站点已有文件副本，但源站点文件未能删除: " + joinItemNames(deleteFailed)
-		if deleteLockBlocked {
-			status = http.StatusLocked
-			message = "移动未完全完成：目标站点已有文件副本，但源站点已恢复文件锁定，未删除源文件: " + joinItemNames(deleteFailed)
-		}
-		c.JSON(status, models.ErrorResponse(message))
+	owner, err := managedFileOwner(destSiteID)
+	if err != nil {
+		respondFileWriteError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": transferSuccessMessage("移动", len(items), skipped)}))
+	for i, item := range items {
+		if err := copyFileOrDirWithOverwrite(srcBase, destBase, item.src, item.dest, owner, item.conflict, fileCopyWriteGuard(destSiteID)); err != nil {
+			log.Printf("跨站移动复制失败 src=%s dest=%s: %v", item.src, item.dest, err)
+			c.JSON(http.StatusConflict, models.ErrorResponse(fmt.Sprintf("移动中断，源项目已保留。已完整复制 %d 项，当前项目：%s", i, item.name)))
+			return
+		}
+	}
+	if len(items) == 0 {
+		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": transferSuccessMessage("移动", 0, skipped)}))
+		return
+	}
+	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"performed": "copy", "source_retained": true, "copied": len(items), "skipped": len(skipped), "message": i18n.TE(c.Request, "files.cross_site_move_copied", i18n.P{"count": strconv.Itoa(len(items))})}))
 }
 
 func (h *FileHandler) Copy(c *gin.Context) {
@@ -2424,206 +2618,150 @@ func (h *FileHandler) Copy(c *gin.Context) {
 		return
 	}
 
+	owner, err := managedFileOwner(destSiteID)
+	if err != nil {
+		respondFileWriteError(c, err)
+		return
+	}
 	for _, item := range items {
-		if err := copyFileOrDirWithOverwrite(srcBase, destBase, item.src, item.dest, item.conflict, fileCopyWriteGuard(destSiteID)); err != nil {
+		if err := copyFileOrDirWithOverwrite(srcBase, destBase, item.src, item.dest, owner, item.conflict, fileCopyWriteGuard(destSiteID)); err != nil {
 			log.Printf("复制失败 src=%s dest=%s: %v", item.src, item.dest, err)
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse("复制失败"))
-			return
-		}
-		if req.SiteID != destSiteID {
-			if err := chownTransferredPath(destSiteID, item.dest); err != nil {
-				// Overwrite may have merged into an existing directory. Its old
-				// contents are not owned by this request and must survive failure.
-				cleanupFailed := cleanupTransferredItems([]fileTransferItem{item})
-				log.Printf("跨站复制权限修复失败 dest=%s: %v", item.dest, err)
-				message := "目标权限修复失败"
-				if item.conflict {
-					message += "；目标已更新并保留，请检查目标权限后重试"
-				} else if len(cleanupFailed) > 0 {
-					message += "，且目标清理失败: " + joinItemNames(cleanupFailed)
-				}
-				c.JSON(http.StatusInternalServerError, models.ErrorResponse(message))
-				return
+			if isFileLockWriteError(err) {
+				respondFileWriteError(c, err)
+			} else {
+				c.JSON(http.StatusInternalServerError, models.ErrorResponse("复制失败"))
 			}
+			return
 		}
 	}
 
 	c.JSON(http.StatusOK, models.SuccessResponse(gin.H{"message": transferSuccessMessage("复制", len(items), skipped)}))
 }
 
-func copyFileOrDir(srcBase, destBase, src, dest string) error {
-	return copyFileOrDirWithOverwrite(srcBase, destBase, src, dest, false)
-}
-
 func fileCopyWriteGuard(siteID int) func(string, bool) error {
 	return func(path string, dir bool) error { return checkSiteFileLockWrite(siteID, path, dir, false) }
 }
 
-func copyFileOrDirWithOverwrite(srcBase, destBase, src, dest string, overwrite bool, guards ...func(string, bool) error) error {
-	if !isPathWithin(srcBase, src) || !isPathWithin(destBase, dest) {
-		return fmt.Errorf("path outside base")
-	}
-	if isSamePath(src, dest) {
-		return fmt.Errorf("source and destination are same")
-	}
-	info, err := os.Stat(src)
+func copyFileOrDirWithOverwrite(srcBase, destBase, src, dest string, owner fileOwnership, overwrite bool, guards ...func(string, bool) error) error {
+	root, err := openManagedFileRoot(srcBase)
 	if err != nil {
 		return err
 	}
-	for _, guard := range guards {
-		if err := guard(dest, info.IsDir()); err != nil {
-			return err
+	defer root.Close()
+	return copyRootedPath(root, destBase, src, dest, owner, overwrite, nil, guards...)
+}
+
+func copyRootedPath(sourceRoot *os.Root, destBase, src, dest string, owner fileOwnership, overwrite bool, ancestors []os.FileInfo, guards ...func(string, bool) error) error {
+	if isSamePath(src, dest) {
+		return fmt.Errorf("source and destination are same")
+	}
+	srcName, err := resolvedFilePathWithin(sourceRoot, src)
+	if err != nil {
+		return err
+	}
+	info, err := sourceRoot.Stat(srcName)
+	if err != nil {
+		return err
+	}
+	parent, err := openFileMutationParent(destBase, dest)
+	if err != nil {
+		return err
+	}
+	defer parent.close()
+	name := filepath.Base(dest)
+	authorize := func() error {
+		for _, guard := range guards {
+			if err := guard(dest, info.IsDir()); err != nil {
+				return err
+			}
+			if parent.canonical != parent.requested {
+				if err := guard(filepath.Join(parent.canonical, name), info.IsDir()); err != nil {
+					return err
+				}
+			}
 		}
+		return nil
+	}
+	if err := authorize(); err != nil {
+		return err
+	}
+	targetName, err := resolvedFilePathWithin(parent.root, dest)
+	if err != nil {
+		return err
+	}
+	targetInfo, err := parent.root.Stat(targetName)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if targetInfo != nil && os.SameFile(info, targetInfo) {
+		return errFileMutationChanged
 	}
 	if info.IsDir() {
-		if isSamePath(src, dest) || isPathWithin(src, dest) {
+		for _, ancestor := range ancestors {
+			if os.SameFile(info, ancestor) {
+				return fmt.Errorf("source contains a directory loop")
+			}
+		}
+		ancestors = append(ancestors, info)
+		if isPathWithin(src, dest) || isPathWithin(dest, src) {
 			return fmt.Errorf("cannot copy directory into itself")
 		}
-		createdDest := false
-		if destInfo, err := os.Stat(dest); err == nil {
-			if !destInfo.IsDir() {
-				return fmt.Errorf("cannot merge directory onto file")
-			}
-		} else if os.IsNotExist(err) {
-			if err := os.MkdirAll(dest, info.Mode().Perm()); err != nil {
+		if targetInfo != nil && !targetInfo.IsDir() {
+			return fmt.Errorf("cannot merge directory onto file")
+		}
+		if targetInfo == nil {
+			if err := parent.checkUnchanged(); err != nil {
 				return err
 			}
-			createdDest = true
-		} else {
-			return err
-		}
-		if createdDest {
-			if err := os.Chmod(dest, info.Mode().Perm()); err != nil {
+			child, err := executor.EnsureRootDirectory(parent.dir, name, info.Mode().Perm(), owner)
+			if err != nil {
 				return err
 			}
+			child.Close()
 		}
-		entries, err := os.ReadDir(src)
+		entries, err := fs.ReadDir(sourceRoot.FS(), filepath.ToSlash(srcName))
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
-			if err := copyFileOrDirWithOverwrite(srcBase, destBase, filepath.Join(src, e.Name()), filepath.Join(dest, e.Name()), overwrite, guards...); err != nil {
+			if err := copyRootedPath(sourceRoot, destBase, filepath.Join(src, e.Name()), filepath.Join(dest, e.Name()), owner, overwrite, ancestors, guards...); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if destInfo, err := os.Stat(dest); err == nil {
-		if destInfo.IsDir() {
+	if targetInfo != nil {
+		if targetInfo.IsDir() {
 			return fmt.Errorf("cannot overwrite directory with file")
 		}
-		if overwrite {
-			return copyFileOverwrite(src, dest, info.Mode().Perm(), guards...)
+		if !overwrite {
+			return os.ErrExist
 		}
-		return fmt.Errorf("destination exists")
-	} else if !os.IsNotExist(err) {
-		return err
 	}
-	return copyFileNoOverwrite(src, dest, info.Mode().Perm(), guards...)
-}
-
-func copyFileNoOverwrite(src, dest string, mode os.FileMode, guards ...func(string, bool) error) error {
-	in, err := os.Open(src)
+	in, err := openRootRegularFile(sourceRoot, srcName)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	opened, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	copyOK := false
-	defer func() {
-		out.Close()
-		if !copyOK {
-			os.Remove(dest)
-		}
-	}()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	if !sameTransferEntry(info, opened) {
+		return errFileMutationChanged
 	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	for _, guard := range guards {
-		if err := guard(dest, false); err != nil {
+	err = publishManagedFile(parent, name, owner, opened.Mode().Perm(), overwrite, func(dst io.Writer) error {
+		_, err := io.Copy(dst, in)
+		if err != nil {
 			return err
 		}
-	}
-	if err := os.Chmod(dest, mode); err != nil {
-		return err
-	}
-	copyOK = true
-	return nil
-}
-
-func copyFileOverwrite(src, dest string, mode os.FileMode, guards ...func(string, bool) error) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	tmp, err := os.CreateTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	copyOK := false
-	defer func() {
-		tmp.Close()
-		if !copyOK {
-			os.Remove(tmpPath)
+		after, err := in.Stat()
+		if err != nil || !sameTransferEntry(opened, after) {
+			return errFileMutationChanged
 		}
-	}()
-
-	if _, err := io.Copy(tmp, in); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	for _, guard := range guards {
-		if err := guard(dest, false); err != nil {
-			return err
-		}
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		return err
-	}
-
-	backupPath := ""
-	if _, err := os.Stat(dest); err == nil {
-		backupPath = uniqueTransferSidecarPath(dest, ".backup")
-		if err := os.Rename(dest, backupPath); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-
-	if err := os.Rename(tmpPath, dest); err != nil {
-		if backupPath != "" {
-			_ = os.Rename(backupPath, dest)
-		}
-		return err
-	}
-	copyOK = true
-	if backupPath != "" {
-		_ = os.Remove(backupPath)
-	}
-	return nil
-}
-
-func uniqueTransferSidecarPath(path, suffix string) string {
-	dir := filepath.Dir(path)
-	name := filepath.Base(path)
-	for i := 0; ; i++ {
-		candidate := filepath.Join(dir, fmt.Sprintf(".%s.olswpanel%s-%d-%d", name, suffix, time.Now().UnixNano(), i))
-		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-	}
+		return nil
+	}, authorize)
+	return err
 }
 
 func (h *FileHandler) CreateDir(c *gin.Context) {
@@ -2671,7 +2809,12 @@ func (h *FileHandler) CreateDir(c *gin.Context) {
 		return
 	}
 
-	if err := os.MkdirAll(fullPath, 0755); err != nil {
+	owner, err := managedFileOwner(siteID)
+	if err != nil {
+		respondFileWriteError(c, err)
+		return
+	}
+	if err := mkdirManagedPath(basePath, fullPath, 0755, owner); err != nil {
 		log.Printf("创建目录失败 path=%s: %v", fullPath, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("创建目录失败"))
 		return
@@ -2728,61 +2871,10 @@ func (h *FileHandler) FixPermissions(c *gin.Context) {
 		c.JSON(http.StatusConflict, models.ErrorResponse(err.Error()))
 		return
 	}
-	webRoot := site.WebRoot
-	root, err := os.OpenRoot(webRoot)
+	dirCount, fileCount, err := executor.RepairSiteFilePermissions(site)
 	if err != nil {
-		log.Printf("权限修复失败 root=%s: %v", webRoot, err)
+		log.Printf("权限修复失败 root=%s: %v", site.WebRoot, err)
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("权限修复失败"))
-		return
-	}
-	defer root.Close()
-	var dirCount, fileCount int
-	err = filepath.Walk(webRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !isPathWithin(webRoot, path) {
-			return fmt.Errorf("权限修复路径越界")
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(webRoot, path)
-		if err != nil {
-			return err
-		}
-		opened, err := root.Open(rel)
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0644)
-		if info.IsDir() {
-			mode = 0755
-		}
-		chmodErr := opened.Chmod(mode)
-		closeErr := opened.Close()
-		if chmodErr != nil {
-			return chmodErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if info.IsDir() {
-			dirCount++
-		} else {
-			fileCount++
-		}
-		return nil
-	})
-	if err != nil {
-		log.Printf("权限修复失败 root=%s: %v", webRoot, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("权限修复失败"))
-		return
-	}
-
-	if err := executor.HardenSiteSensitivePermissions(site.Domain, webRoot, site.SystemUser); err != nil {
-		log.Printf("安全权限修复失败 root=%s: %v", webRoot, err)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse("安全权限修复失败"))
 		return
 	}
 

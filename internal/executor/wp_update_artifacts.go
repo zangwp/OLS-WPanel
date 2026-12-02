@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/zangwp/OLS-WPanel/internal/config"
 )
 
 var wpUpdateTaskIDPattern = regexp.MustCompile(`^wpu_[0-9a-f]{32}$`)
@@ -418,7 +420,7 @@ func archiveWordPressCore(webRoot, target string) error {
 }
 
 func defaultWPUpdateDatabaseDumper(_ context.Context, dbName, target string) error {
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return errors.New("database credentials unavailable")
 	}

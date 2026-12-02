@@ -18,20 +18,6 @@ func siteConfigBaseName(siteName string) string {
 	return siteName
 }
 
-func pathBaseWithoutExt(path, fallback string) string {
-	base := strings.TrimSpace(filepath.Base(path))
-	if base == "." || base == string(filepath.Separator) {
-		base = ""
-	}
-	if ext := filepath.Ext(base); ext != "" {
-		base = strings.TrimSuffix(base, ext)
-	}
-	if base == "" {
-		base = fallback
-	}
-	return base
-}
-
 func phpSocketPath(cfg *config.Config, persistedPath, domain string) string {
 	if strings.TrimSpace(persistedPath) != "" {
 		return filepath.Clean(persistedPath)

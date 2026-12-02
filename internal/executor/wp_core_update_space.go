@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/zangwp/OLS-WPanel/internal/config"
 )
 
 const wpCoreMinimumReserve = uint64(1 << 30)
@@ -117,7 +119,7 @@ func wpCoreDatabaseBytes(ctx context.Context, dbName string) (uint64, error) {
 	if !isValidMySQLIdentifier(dbName) {
 		return 0, errors.New("invalid database name")
 	}
-	password := readMariaDBPassword()
+	password := config.MariaDBRootPassword()
 	if password == "" {
 		return 0, errors.New("database credentials unavailable")
 	}

@@ -1,12 +1,13 @@
 package database
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 )
 
 // OpenExisting is for short terminal tasks that must never create an empty
@@ -33,12 +34,7 @@ func OpenExisting(dbPath string, readOnly bool) error {
 	if readOnly {
 		parameters.Add("_pragma", "query_only(1)")
 	}
-	uriPath := filepath.ToSlash(dbPath)
-	if filepath.VolumeName(dbPath) != "" {
-		uriPath = "/" + uriPath
-	}
-	dsn := (&url.URL{Scheme: "file", Path: uriPath, RawQuery: parameters.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqlitefile.Open(dbPath, parameters.Encode())
 	if err != nil {
 		return fmt.Errorf("open existing sqlite: %w", err)
 	}

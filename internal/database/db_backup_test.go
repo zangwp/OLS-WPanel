@@ -191,6 +191,19 @@ func TestVerifyDBBackup(t *testing.T) {
 	if err := VerifyDBBackup(dbPath); err != nil {
 		t.Fatalf("VerifyDBBackup(valid) error = %v", err)
 	}
+	if err := VerifyPanelDBBackup(dbPath); err == nil {
+		t.Fatal("a valid SQLite file without panel tables must not be restored")
+	}
+}
+
+func TestVerifyDBBackupDoesNotCreateMissingFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.db")
+	if err := VerifyPanelDBBackup(path); err == nil {
+		t.Fatal("missing backup accepted")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("verification changed the missing backup path: %v", err)
+	}
 }
 
 func TestVerifyDBBackupRejectsInvalidSQLite(t *testing.T) {

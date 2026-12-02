@@ -70,7 +70,7 @@ func ConfigureWPLoginFailureLogging(webRoot, logDir, systemUser string) error {
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(configPath)
+	data, err := readSiteWPConfig(webRoot)
 	if err != nil {
 		return err
 	}
@@ -91,7 +91,7 @@ func migrateWPLoginFailureLogging(webRoot, logDir, systemUser string) (func() er
 	if err != nil {
 		return nil, err
 	}
-	before, err := os.ReadFile(configPath)
+	before, err := readSiteWPConfig(webRoot)
 	if os.IsNotExist(err) {
 		return noop, nil
 	}
@@ -105,7 +105,7 @@ func migrateWPLoginFailureLogging(webRoot, logDir, systemUser string) (func() er
 	}
 	after := []byte(renderWPLoginFailureLogging(string(before), filepath.Join(filepath.Clean(logDir), wpLoginFailureLogName)))
 	restore := func() error {
-		current, err := os.ReadFile(configPath)
+		current, err := readSiteWPConfig(webRoot)
 		if err != nil {
 			return err
 		}
@@ -215,7 +215,7 @@ func wpLoginAuditTraversal(logDir string, gid int) error {
 
 // This reports installation, not recent traffic or proof that a ban occurred.
 func WPLoginFailureLoggingConfigured(webRoot, logDir string, systemUser ...string) bool {
-	configPath, err := managedWordPressPath(webRoot, "wp-config.php")
+	_, err := managedWordPressPath(webRoot, "wp-config.php")
 	if err != nil {
 		return false
 	}
@@ -237,7 +237,7 @@ func WPLoginFailureLoggingConfigured(webRoot, logDir string, systemUser ...strin
 			return false
 		}
 	}
-	data, err := os.ReadFile(configPath)
+	data, err := readSiteWPConfig(webRoot)
 	if err != nil {
 		return false
 	}

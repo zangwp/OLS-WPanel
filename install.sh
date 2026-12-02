@@ -57,6 +57,8 @@ REPAIR_BIN_EXISTED=false
 REPAIR_UNIT_EXISTED=false
 REPAIR_TLS_EXISTED=false
 REPAIR_DB_EXISTED=false
+REPAIR_BINARY_STAGED=false
+REPAIR_MARKER_CREATED=false
 REPAIR_LICENSE_DIR_EXISTED=false
 REPAIR_MUTATED=false
 REPAIR_INACTIVE_HEALTH_VERIFIED=false
@@ -335,7 +337,7 @@ cleanup_install_workdir() {
 cleanup_atomic_stage_file() {
 	[[ -n "$ATOMIC_STAGE_PATH" ]] || return 0
 	case "$ATOMIC_STAGE_PATH" in
-		/usr/local/bin/.ols-wpanel.ols-install.????????|/www/ols-wpanel/.panel.db.ols-install.????????)
+		"${BIN_PATH%/*}/.${BIN_PATH##*/}.ols-install."????????|"${DB_PATH%/*}/.${DB_PATH##*/}.ols-install."????????)
 			rm -f -- "$ATOMIC_STAGE_PATH"
 			;;
 		*)
@@ -703,13 +705,8 @@ BBREOF
         fi
     fi
 
-    # File descriptor limits.
-    if ! grep -q "nofile 65535" /etc/security/limits.conf 2>/dev/null; then
-        cat >> /etc/security/limits.conf << 'LIMITSEOF'
-* soft nofile 65535
-* hard nofile 65535
-LIMITSEOF
-    fi
+    # The panel's systemd unit sets LimitNOFILE for the service. Login-session
+    # limits belong to the administrator and do not configure systemd services.
 
     log_info "系统内核优化完成"
 }
@@ -1172,7 +1169,7 @@ validate_no_panel_service_dropins() {
     # hand-written partial directory list.
     while IFS= read -r unit_dir; do
         [[ -n "$unit_dir" ]] || continue
-        for dropin_name in ols-wpanel.service.d yub-.service.d service.d; do
+        for dropin_name in ols-wpanel.service.d ols-.service.d service.d; do
             dropin_dir="${unit_dir%/}/${dropin_name}"
             if [[ -e "$dropin_dir" ]] || [[ -L "$dropin_dir" ]]; then
                 [[ -d "$dropin_dir" ]] && [[ ! -L "$dropin_dir" ]] || return 1
@@ -1419,6 +1416,51 @@ prepare_panel_candidate() {
     log_info "安装包 ${INSTALLER_RELEASE_VERSION} 签名与完整性验证通过（${bundle_source}）"
 }
 
+check_repair_plans() {
+    python3 -c '
+import json, os, pathlib, re, sys
+directory = pathlib.Path(json.load(sys.stdin)["data_dir"])
+if os.path.lexists(directory / "update_rollback.json"):
+    sys.exit("repair: panel update pending")
+if directory.exists():
+    for entry in os.listdir(directory):
+        if re.fullmatch(r"panel-db-restore-[0-9]+\.json", entry):
+            sys.exit("repair: database restore pending")
+' <<< "$repair_check"
+}
+
+lock_repair_database() {
+    # Use the same inode as the terminal tasks' AcquirePanelDBWriter lock.
+    # Validate its entire directory path before reopening it on the shell FD.
+    DB_PATH=$(python3 -c '
+import json, os, pathlib, stat, sys
+path = json.load(sys.stdin)["sqlite_path"]
+if not isinstance(path, str) or not path.startswith("/") or path != os.path.realpath(path) or any(ord(c) < 32 or ord(c) == 127 for c in path):
+    sys.exit("repair: invalid SQLite path")
+parent = pathlib.Path(path).parent
+for directory in pathlib.Path(path).parents:
+    info = directory.lstat()
+    sticky_ancestor = directory != parent and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not sticky_ancestor):
+        sys.exit("repair: unsafe SQLite directory")
+info = os.lstat(path)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    sys.exit("repair: unsafe SQLite file")
+fd = os.open(path + ".maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+info = os.fstat(fd)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+    sys.exit("repair: unsafe SQLite lock")
+os.close(fd)
+print(path)' <<< "$repair_check") || return 1
+    exec 8<>"${DB_PATH}.maintenance.lock" || return 1
+    flock -xn 8 || return 1
+    if [[ -e "${DB_PATH}.install-repair.pending" || -L "${DB_PATH}.install-repair.pending" ]]; then
+        log_warn "上次 repair 尚未完成，请核对 ${DB_PATH}.install-repair.pending 中记录的备份"
+        return 1
+    fi
+    check_repair_plans
+}
+
 create_repair_backup() {
     local timestamp=""
     local license_file=""
@@ -1432,6 +1474,34 @@ create_repair_backup() {
     fi
     install -d -m 0700 "$REPAIR_BACKUP_DIR"
 
+    if $REPAIR_BIN_EXISTED; then
+        check_repair_plans || log_error "面板更新或数据库恢复仍在执行，请在完成后重试"
+        [[ -f "$DB_PATH" && ! -L "$DB_PATH" ]] || log_error "repair 配置中的 SQLite 数据库已消失"
+        install -m 0755 "$BIN_PATH" "$REPAIR_BACKUP_DIR/ols-wpanel"
+        cmp -s -- "$BIN_PATH" "$REPAIR_BACKUP_DIR/ols-wpanel" && sync -f "$REPAIR_BACKUP_DIR" || \
+            log_error "无法验证 repair 前的面板程序备份"
+        (umask 077; set -o noclobber; printf '%s\n' "$REPAIR_BACKUP_DIR" > "${DB_PATH}.install-repair.pending") || \
+            log_error "无法创建 repair 维护标记"
+        REPAIR_MARKER_CREATED=true
+        sync -f "${DB_PATH}.install-repair.pending" || log_error "无法持久化 repair 维护标记"
+        # Older cron binaries predate the maintenance lock. Switch their entry
+        # point while offline, then require every old process to have exited.
+        REPAIR_BINARY_STAGED=true
+        atomic_install_managed_file "$PANEL_CANDIDATE" "$BIN_PATH" 0755 || \
+            log_error "repair 无法切换到支持数据库维护锁的面板程序"
+        python3 - "$BIN_PATH" <<'PY' || log_error "旧版面板任务仍在运行，或无法核对进程；请等待任务结束后再修复"
+import os, sys
+for entry in os.scandir("/proc"):
+    if not entry.name.isdecimal():
+        continue
+    try:
+        path = os.readlink(entry.path + "/exe")
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    if path == sys.argv[1] + " (deleted)":
+        sys.exit(1)
+PY
+    fi
     install -m 0600 "$CONFIG_FILE" "$REPAIR_BACKUP_DIR/config.json"
     # Preserve the separate MFA encryption key alongside the private repair
     # snapshot. Ordinary downloadable database backups deliberately exclude it.
@@ -1453,9 +1523,6 @@ create_repair_backup() {
         sqlite3 "$DB_PATH" ".timeout 10000" ".backup $REPAIR_BACKUP_DIR/panel.db"
         [[ "$(sqlite3 "$REPAIR_BACKUP_DIR/panel.db" 'PRAGMA integrity_check;')" == "ok" ]] || \
             log_error "repair备份SQLite完整性检查失败"
-    fi
-    if $REPAIR_BIN_EXISTED; then
-        install -m 0755 "$BIN_PATH" "$REPAIR_BACKUP_DIR/ols-wpanel"
     fi
     if $REPAIR_UNIT_EXISTED; then
         install -m 0644 "$SERVICE_PATH" "$REPAIR_BACKUP_DIR/ols-wpanel.service"
@@ -1508,6 +1575,7 @@ prepare_repair_snapshot() {
             log_error "repair快照前ols-wpanel仍在运行；未创建快照"
         fi
     fi
+    repair_service_stopped || log_error "repair 快照前无法确认面板已停服，请检查 systemd 状态"
     create_repair_backup
 }
 
@@ -1622,9 +1690,14 @@ repair_rollback() {
     [[ "$REPAIR_COMMITTED" == false ]] || return 0
 
     if [[ "$REPAIR_MUTATED" != true ]]; then
-        # Snapshot preparation may have stopped an originally active service
-        # before a backup failure. No persistent repair data changed yet, so
-        # restore only the original runtime state.
+        # A snapshot failure may occur after replacing the legacy CLI entry
+        # point but before changing the database or applying configuration.
+        if [[ "${REPAIR_BINARY_STAGED:-false}" == true ]] &&
+           ! atomic_install_managed_file "$REPAIR_BACKUP_DIR/ols-wpanel" "$BIN_PATH" 0755; then
+            log_warn "严重：repair 未能恢复原面板程序；已保持停服，备份位于 $REPAIR_BACKUP_DIR"
+            return 0
+        fi
+        clear_repair_marker || { log_warn "无法清除 repair 维护标记，已保持停服"; return 0; }
         if $REPAIR_SERVICE_WAS_ACTIVE && $REPAIR_SERVICE_STOPPED_FOR_SNAPSHOT; then
             systemctl start ols-wpanel 2>/dev/null || \
                 log_warn "严重：repair快照失败后无法恢复原active状态，请手动启动ols-wpanel"
@@ -1636,8 +1709,8 @@ repair_rollback() {
         # closed instead of leaving the candidate service running.
         systemctl stop ols-wpanel 2>/dev/null || \
             log_warn "严重：repair备份目录不可用，且无法确认ols-wpanel已停止，请立即手动停服"
-        if systemctl is-active --quiet ols-wpanel 2>/dev/null; then
-            log_warn "严重：repair备份目录不可用，ols-wpanel仍在运行；请立即手动停服并从服务器快照恢复"
+        if ! repair_service_stopped; then
+            log_warn "严重：repair备份目录不可用，无法确认面板已停服；请手动检查服务并从服务器快照恢复"
         else
             log_warn "严重：repair备份目录不可用，已保持ols-wpanel停止；请从服务器快照恢复"
         fi
@@ -1660,38 +1733,15 @@ repair_rollback() {
             log_warn "repair回滚时systemctl stop返回失败，但ols-wpanel已停止；继续恢复"
         fi
     fi
-    if systemctl is-active --quiet ols-wpanel 2>/dev/null; then
+    if ! repair_service_stopped; then
         log_warn "严重：repair回滚时ols-wpanel仍在运行，未恢复面板数据库，旧面板不会重新启动"
+        return 0
+    fi
+    if $db_rollback_ok && ! restore_repair_database; then
+        log_warn "严重：repair前的面板数据库恢复失败，旧面板不会重新启动，请手动核对"
         db_rollback_ok=false
     fi
-    if $db_rollback_ok; then
-        if $REPAIR_DB_EXISTED; then
-            if atomic_install_managed_file "$REPAIR_BACKUP_DIR/panel.db" "$DB_PATH" 0600; then
-                if ! rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"; then
-                    log_warn "严重：repair数据库恢复后无法移除SQLite sidecar，旧面板不会重新启动，请手动核对"
-                    db_rollback_ok=false
-                fi
-            else
-                log_warn "严重：repair前的面板数据库恢复失败，旧面板不会重新启动，请联系开发者处理"
-                db_rollback_ok=false
-            fi
-        elif ! rm -f "$DB_PATH" "${DB_PATH}-wal" "${DB_PATH}-shm"; then
-            log_warn "严重：无法移除repair期间创建的面板数据库，旧面板不会重新启动，请手动核对"
-            db_rollback_ok=false
-        fi
-    fi
 
-    if $REPAIR_BIN_EXISTED; then
-		if ! atomic_install_managed_file "$REPAIR_BACKUP_DIR/ols-wpanel" "$BIN_PATH" 0755; then
-			log_warn "严重：repair前的面板二进制原子恢复失败，旧面板不会重新启动，请联系开发者处理"
-			db_rollback_ok=false
-		fi
-    else
-        if ! rm -f "$BIN_PATH"; then
-            log_warn "严重：无法移除repair期间创建的面板二进制，旧面板不会重新启动，请手动核对"
-            db_rollback_ok=false
-        fi
-    fi
     if $REPAIR_UNIT_EXISTED; then
         if ! install -m 0644 "$REPAIR_BACKUP_DIR/ols-wpanel.service" "$SERVICE_PATH"; then
             log_warn "严重：repair前的systemd unit恢复失败，旧面板不会重新启动，请手动核对"
@@ -1763,6 +1813,21 @@ repair_rollback() {
         log_warn "严重：repair回滚后systemd daemon-reload失败，旧面板不会重新启动，请手动核对"
         runtime_rollback_ok=false
     fi
+    if $db_rollback_ok && $runtime_rollback_ok && $license_rollback_ok; then
+        if $REPAIR_BIN_EXISTED; then
+            if ! atomic_install_managed_file "$REPAIR_BACKUP_DIR/ols-wpanel" "$BIN_PATH" 0755; then
+                log_warn "严重：repair前的面板二进制原子恢复失败，旧面板不会重新启动"
+                runtime_rollback_ok=false
+            fi
+        elif ! rm -f -- "$BIN_PATH"; then
+            log_warn "严重：无法移除repair期间创建的面板二进制"
+            runtime_rollback_ok=false
+        fi
+        if $runtime_rollback_ok && ! clear_repair_marker; then
+            log_warn "严重：无法清除 repair 维护标记，旧面板不会重新启动"
+            runtime_rollback_ok=false
+        fi
+    fi
     if $REPAIR_SERVICE_WAS_ACTIVE && $db_rollback_ok && $runtime_rollback_ok && $license_rollback_ok; then
         systemctl start ols-wpanel 2>/dev/null || \
             log_warn "严重：repair回滚完成但无法恢复原active状态，请手动启动ols-wpanel"
@@ -1770,6 +1835,23 @@ repair_rollback() {
         systemctl stop ols-wpanel 2>/dev/null || \
             log_warn "严重：repair回滚未完整成功且无法确认ols-wpanel保持停止，请立即手动停服并核对"
     fi
+}
+
+repair_service_stopped() {
+    local state pid
+    state=$(systemctl show ols-wpanel.service --property=ActiveState --value) || return 1
+    pid=$(systemctl show ols-wpanel.service --property=MainPID --value) || return 1
+    [[ "$pid" == 0 && ( "$state" == inactive || "$state" == failed ) ]]
+}
+
+clear_repair_marker() {
+    [[ "${REPAIR_MARKER_CREATED:-false}" == true ]] || return 0
+    local marker="${DB_PATH}.install-repair.pending" recorded=""
+    [[ -f "$marker" && ! -L "$marker" ]] || return 1
+    [[ "$(stat -c '%u:%h:%a' -- "$marker")" == "$EUID:1:600" ]] || return 1
+    IFS= read -r recorded < "$marker" && [[ "$recorded" == "$REPAIR_BACKUP_DIR" ]] || return 1
+    rm -- "$marker" && sync -f "${DB_PATH%/*}" || return 1
+    REPAIR_MARKER_CREATED=false
 }
 
 apt_candidate_version() {
@@ -1780,6 +1862,50 @@ apt_candidate_version() {
     # though a valid Candidate line was already produced.
     LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | \
         awk '$1 == "Candidate:" && !found { print $2; found = 1 }'
+}
+
+restore_repair_database() {
+    local directory="${DB_PATH%/*}" base="${DB_PATH##*/}" saved="" suffix="" path=""
+    local rollback_ok=true
+    local -a moved=()
+    for suffix in '' -wal -shm -journal; do
+        path="${DB_PATH}${suffix}"
+        if [[ -e "$path" || -L "$path" ]]; then
+            [[ -f "$path" && ! -L "$path" ]] || return 1
+            [[ "$(stat -c '%u:%h' -- "$path")" == "$EUID:1" ]] || return 1
+        fi
+    done
+    saved=$(mktemp -d -- "$directory/.ols-repair-db.XXXXXXXX") || return 1
+    # Keep the old main file and its journals together on the same filesystem.
+    # No old journal may remain at the live path when the snapshot is published.
+    for suffix in '' -wal -shm -journal; do
+        path="${DB_PATH}${suffix}"
+        [[ -e "$path" ]] || continue
+        if ! mv -T -- "$path" "$saved/$base$suffix"; then
+            rollback_ok=false
+            break
+        fi
+        moved+=("$suffix")
+    done
+    if $rollback_ok && sync -f "$directory" &&
+       { ! $REPAIR_DB_EXISTED || atomic_install_managed_file "$REPAIR_BACKUP_DIR/panel.db" "$DB_PATH" 0600; }; then
+        for suffix in "${moved[@]}"; do
+            rm -f -- "$saved/$base$suffix" || log_warn "回滚成功，隔离目录内仍有 SQLite 文件：$saved"
+        done
+        rmdir -- "$saved" 2>/dev/null || log_warn "请在核对后清理隔离目录：$saved"
+        return 0
+    fi
+    # A directory sync may have failed after atomic publication. In that case
+    # keep the complete previous generation isolated for manual recovery.
+    if [[ ! -e "$DB_PATH" ]]; then
+        local index
+        for ((index=${#moved[@]}-1; index>=0; index--)); do
+            suffix="${moved[index]}"
+            mv -T -- "$saved/$base$suffix" "${DB_PATH}${suffix}" || break
+        done
+    fi
+    rmdir -- "$saved" 2>/dev/null || log_warn "已保留 SQLite 回滚文件：$saved"
+    return 1
 }
 
 apt_package_available() {
@@ -2554,7 +2680,6 @@ do_purge() {
     UNINSTALL_STAGE="移除面板系统调优"
     rm -f /etc/sysctl.d/99-ols-wpanel.conf /etc/sysctl.d/99-ols-wpanel-vps.conf /etc/sysctl.d/.ols-wpanel-vps-original.json
     sysctl --system >/dev/null 2>&1 || log_warn "系统其余 sysctl 配置重载失败；面板调优文件已移除，继续清理"
-    sed -i '/nofile 65535/d' /etc/security/limits.conf 2>/dev/null || true
     echo -e "  ${GREEN}✓${NC} OLS 系统调优配置已移除"
 
     echo -e "  → 删除面板文件..."
@@ -3028,6 +3153,7 @@ if $REPAIR_MODE; then
             log_error "repair自动安装sqlite3失败，请检查APT后重试"
         command -v sqlite3 >/dev/null 2>&1 || log_error "repair安装sqlite3后仍无法找到该命令"
     fi
+    lock_repair_database || log_error "repair 无法独占配置中的 SQLite 数据库，请检查目录权限或等待维护任务结束后重试"
     prepare_repair_snapshot
     log_info "repair预检与备份完成"
 else
@@ -3794,9 +3920,13 @@ log_info "部署面板二进制..."
 prepare_panel_candidate
 verify_complete_release_bundle || \
     log_error "部署前面板与许可发布包完整性复核失败"
-if $REPAIR_MODE; then REPAIR_MUTATED=true; fi
-atomic_install_managed_file "$PANEL_CANDIDATE" "$BIN_PATH" 0755 || \
-	log_error "面板二进制同目录原子部署失败"
+if $REPAIR_MODE; then
+    REPAIR_MUTATED=true
+    cmp -s -- "$PANEL_CANDIDATE" "$BIN_PATH" || log_error "repair 快照后面板二进制发生变化"
+else
+    atomic_install_managed_file "$PANEL_CANDIDATE" "$BIN_PATH" 0755 || \
+        log_error "面板二进制同目录原子部署失败"
+fi
 log_info "面板二进制已原子部署"
 install_release_license_documentation || \
     log_error "无法安全安装已验签的 OLS WPanel 许可文档"
@@ -3885,6 +4015,9 @@ if $REPAIR_MODE; then
     "$BIN_PATH" --repair-config-check --config "$CONFIG_FILE" >/dev/null || \
         log_error "repair后配置复核失败"
     REPAIR_COMMITTED=true
+    clear_repair_marker || log_error "repair 已通过验证，但维护标记清理失败，请核对 ${DB_PATH}.install-repair.pending"
+    flock -u 8
+    exec 8>&-
 fi
 
 probe_install_egress_ip() {

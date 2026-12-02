@@ -1,55 +1,72 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 )
 
-const panelDBRestoreStatusFile = "panel-db-restore-status.json"
+const (
+	panelDBRestoreStatusFile   = "panel-db-restore-status.json"
+	panelDBRestoreHandoffGrace = 30 * time.Second
+)
 
 type PanelDBRestoreStatus struct {
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	Message        string `json:"message"`
-	SafeBackupName string `json:"safe_backup_name,omitempty"`
-	UpdatedAt      string `json:"updated_at"`
+	ID                string `json:"id"`
+	RequestID         string `json:"request_id,omitempty"`
+	Status            string `json:"status"`
+	Message           string `json:"message"`
+	SafeBackupName    string `json:"safe_backup_name,omitempty"`
+	UpdatedAt         string `json:"updated_at"`
+	DatabaseUntouched bool   `json:"database_untouched,omitempty"`
 }
 
 type panelDBRestorePlan struct {
 	ID         string `json:"id"`
+	RequestID  string `json:"request_id,omitempty"`
 	DBPath     string `json:"db_path"`
 	BackupPath string `json:"backup_path"`
 	SafeBackup string `json:"safe_backup"`
 	StatusPath string `json:"status_path"`
 	PlanPath   string `json:"plan_path"`
 	HealthURL  string `json:"health_url"`
+	InputDir   string `json:"input_dir,omitempty"`
 }
 
 var (
-	panelLifecycleMu      sync.Mutex
-	panelDBRestoreCommand = func(name string, args ...string) error {
-		out, err := exec.Command(name, args...).CombinedOutput()
+	ErrInvalidPanelDBRestoreBackup = errors.New("无法安全恢复此备份")
+	panelDBRestorePreparing        atomic.Bool
+	panelLifecycleMu               sync.Mutex
+	panelDBRestoreCommand          = func(name string, args ...string) error {
+		timeout := 95 * time.Second
+		if name == "systemd-run" {
+			timeout = 10 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
-	panelDBRestoreHealthCheck = healthCheck
-	panelDBRestoreWaitHealth  = waitPanelDBRestoreHealth
-	panelDBRestoreUnitActive  = func(id string) bool {
-		return exec.Command("systemctl", "is-active", "--quiet", "ols-wpanel-db-restore-"+id).Run() == nil
-	}
+	panelDBRestoreHealthCheck  = healthCheck
+	panelDBRestoreWaitHealth   = waitPanelDBRestoreHealth
+	panelDBRestoreUnitInactive = systemdUnitConfirmedInactive
+	panelDBRestoreStopAndWait  = stopPanelServiceAndWaitInactive
 )
 
 func PanelDBRestoreStatusPath(cfg *config.Config) string {
@@ -57,21 +74,69 @@ func PanelDBRestoreStatusPath(cfg *config.Config) string {
 }
 
 func ReadPanelDBRestoreStatus(cfg *config.Config) PanelDBRestoreStatus {
-	status := PanelDBRestoreStatus{Status: "idle"}
-	if cfg == nil {
-		return status
-	}
-	data, err := os.ReadFile(PanelDBRestoreStatusPath(cfg))
-	if err == nil {
-		_ = json.Unmarshal(data, &status)
-	}
+	status, _ := readPanelDBRestoreStatus(cfg)
 	return status
 }
 
+func readPanelDBRestoreStatus(cfg *config.Config) (PanelDBRestoreStatus, error) {
+	status := PanelDBRestoreStatus{Status: "idle"}
+	if cfg == nil {
+		return status, nil
+	}
+	data, err := os.ReadFile(PanelDBRestoreStatusPath(cfg))
+	if errors.Is(err, os.ErrNotExist) {
+		return status, nil
+	}
+	if err != nil {
+		return status, err
+	}
+	if err := json.Unmarshal(data, &status); err != nil {
+		return PanelDBRestoreStatus{Status: "idle"}, err
+	}
+	return status, nil
+}
+
+// PendingPanelDBRestorePath keeps the restarted daemon in maintenance while
+// the restore worker checks health. An interrupted replacement remains gated.
+func PendingPanelDBRestorePath(cfg *config.Config) string {
+	return pendingPanelDBRestorePath(cfg, ReconcilePanelDBRestoreStatus(cfg))
+}
+
+func pendingPanelDBRestorePath(cfg *config.Config, status PanelDBRestoreStatus) string {
+	if cfg == nil || status.ID == "" || (status.Status != "running" && status.Status != "failed") {
+		return ""
+	}
+	for _, ch := range status.ID {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	path := filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+status.ID+".json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	return path
+}
+
 func ReconcilePanelDBRestoreStatus(cfg *config.Config) PanelDBRestoreStatus {
-	status := ReadPanelDBRestoreStatus(cfg)
-	if status.Status != "running" || status.ID == "" || panelDBRestoreUnitActive(status.ID) {
+	return reconcilePanelDBRestoreStatus(cfg, ReadPanelDBRestoreStatus(cfg))
+}
+
+func reconcilePanelDBRestoreStatus(cfg *config.Config, status PanelDBRestoreStatus) PanelDBRestoreStatus {
+	if status.Status != "running" || status.ID == "" {
 		return status
+	}
+	// The parent publishes running before dispatch, closing the CLI gate.
+	// A status poll during that window must not declare that the job exited.
+	updatedAt, err := time.Parse(time.RFC3339, status.UpdatedAt)
+	if err == nil && time.Since(updatedAt) < panelDBRestoreHandoffGrace {
+		return status
+	}
+	if !panelDBRestoreUnitInactive("ols-wpanel-db-restore-" + status.ID + ".service") {
+		return status
+	}
+	if latest := ReadPanelDBRestoreStatus(cfg); latest.ID != status.ID || latest.Status != "running" {
+		return latest
 	}
 	status.Status = "failed"
 	status.Message = "面板数据库恢复任务意外中断，请检查面板状态后重试"
@@ -80,7 +145,24 @@ func ReconcilePanelDBRestoreStatus(cfg *config.Config) PanelDBRestoreStatus {
 	return status
 }
 
-func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreStatus, error) {
+// PanelDBRestoreStatusForUI includes preparation before the durable worker
+// status is published. The startup gate continues to use the durable status.
+func PanelDBRestoreStatusForUI(cfg *config.Config) PanelDBRestoreStatus {
+	if panelDBRestorePreparing.Load() {
+		return PanelDBRestoreStatus{Status: "preparing"}
+	}
+	status, err := readPanelDBRestoreStatus(cfg)
+	if err != nil {
+		return PanelDBRestoreStatus{Status: "unknown"}
+	}
+	status = reconcilePanelDBRestoreStatus(cfg, status)
+	if panelDBRestorePreparing.Load() {
+		return PanelDBRestoreStatus{Status: "preparing"}
+	}
+	return status
+}
+
+func StartPanelDBRestore(cfg *config.Config, configPath, backupPath, requestID string) (PanelDBRestoreStatus, error) {
 	if cfg == nil {
 		return PanelDBRestoreStatus{}, errors.New("面板配置不可用")
 	}
@@ -88,6 +170,8 @@ func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreS
 		return PanelDBRestoreStatus{}, errors.New("已有面板维护操作正在执行")
 	}
 	defer panelLifecycleMu.Unlock()
+	panelDBRestorePreparing.Store(true)
+	defer panelDBRestorePreparing.Store(false)
 	releaseOperations, err := panelOperations.beginUpdate()
 	if err != nil {
 		return PanelDBRestoreStatus{}, err
@@ -98,14 +182,56 @@ func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreS
 			releaseOperations()
 		}
 	}()
+	if PendingPanelInstallRepairPath(cfg) != "" {
+		return PanelDBRestoreStatus{}, errPanelDatabaseBusy
+	}
 	if SnapshotPanelUpdateStatus().Running {
 		return PanelDBRestoreStatus{}, errors.New("面板正在更新，请稍后再恢复")
 	}
-	if current := ReconcilePanelDBRestoreStatus(cfg); current.Status == "running" {
-		return PanelDBRestoreStatus{}, errors.New("已有面板数据库恢复正在执行")
+	if err := checkNoPendingRollbackPlan(rollbackPlanPath(cfg)); err != nil {
+		return PanelDBRestoreStatus{}, err
+	}
+	if pending := PendingPanelDBRestorePath(cfg); pending != "" {
+		return PanelDBRestoreStatus{}, errors.New("已有面板数据库恢复正在执行或等待人工处理")
 	}
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		return PanelDBRestoreStatus{}, errors.New("systemd-run 不可用，无法安全恢复面板数据库")
+	}
+	configPath, err = filepath.Abs(configPath)
+	if err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("无法解析面板配置文件路径: %w", err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return PanelDBRestoreStatus{}, err
+	}
+	releaseDB, err := lockPanelDatabase(cfg, syscall.LOCK_EX)
+	if err != nil {
+		return PanelDBRestoreStatus{}, err
+	}
+	defer releaseDB()
+	inputs, err := os.MkdirTemp(cfg.Panel.DataDir, ".panel-db-restore-input-")
+	if err != nil {
+		return PanelDBRestoreStatus{}, err
+	}
+	defer func() {
+		if !handedOff {
+			_ = os.RemoveAll(inputs)
+		}
+	}()
+	selected := filepath.Join(inputs, "selected.db")
+	if err := replacePanelFileAtomically(backupPath, selected, 0600); err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("暂存所选备份失败: %w", err)
+	}
+	if err := database.VerifyPanelDBBackup(selected); err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("%w，备份校验失败: %w", ErrInvalidPanelDBRestoreBackup, err)
+	}
+	version, err := database.DBBackupSchemaVersion(selected)
+	if err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("%w，读取备份版本失败: %w", ErrInvalidPanelDBRestoreBackup, err)
+	}
+	if version != "" && CompareVersions(version, database.LatestVersion()) > 0 {
+		return PanelDBRestoreStatus{}, fmt.Errorf("%w，备份来自更高版本的 OLS WPanel", ErrInvalidPanelDBRestoreBackup)
 	}
 
 	backupDir := filepath.Join(cfg.Panel.BackupDir, "panel-db")
@@ -113,15 +239,18 @@ func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreS
 	if err != nil {
 		return PanelDBRestoreStatus{}, fmt.Errorf("恢复前安全备份失败: %w", err)
 	}
-	if err := database.VerifyDBBackup(safeBackup); err != nil {
-		_ = os.Remove(safeBackup)
-		return PanelDBRestoreStatus{}, fmt.Errorf("恢复前安全备份校验失败: %w", err)
+	safeInput := filepath.Join(inputs, filepath.Base(safeBackup))
+	if err := replacePanelFileAtomically(safeBackup, safeInput, 0600); err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("暂存恢复前安全备份失败: %w", err)
+	}
+	if err := database.VerifyPanelDBBackup(safeInput); err != nil {
+		return PanelDBRestoreStatus{}, fmt.Errorf("暂存恢复前安全备份校验失败: %w", err)
 	}
 
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 	planPath := filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+id+".json")
-	status := PanelDBRestoreStatus{ID: id, Status: "running", Message: "面板数据库恢复中", SafeBackupName: filepath.Base(safeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
-	plan := panelDBRestorePlan{ID: id, DBPath: cfg.SQLite.Path, BackupPath: backupPath, SafeBackup: safeBackup, StatusPath: PanelDBRestoreStatusPath(cfg), PlanPath: planPath, HealthURL: healthURL(cfg)}
+	status := PanelDBRestoreStatus{ID: id, RequestID: requestID, Status: "running", Message: "面板数据库恢复中", SafeBackupName: filepath.Base(safeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
+	plan := panelDBRestorePlan{ID: id, RequestID: requestID, DBPath: cfg.SQLite.Path, BackupPath: selected, SafeBackup: safeInput, StatusPath: PanelDBRestoreStatusPath(cfg), PlanPath: planPath, HealthURL: healthURL(cfg), InputDir: inputs}
 	if err := writePanelDBRestoreJSON(planPath, plan); err != nil {
 		return PanelDBRestoreStatus{}, err
 	}
@@ -130,12 +259,27 @@ func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreS
 		return PanelDBRestoreStatus{}, err
 	}
 
-	executable, err := os.Executable()
-	if err != nil {
-		return PanelDBRestoreStatus{}, err
-	}
+	// The published running status bars new CLI writers until the child takes
+	// its own lock, with the daemon writer admission still closed.
+	releaseDB()
 	unit := "ols-wpanel-db-restore-" + id
-	if err := panelDBRestoreCommand("systemd-run", "--unit", unit, "--collect", "--property", "Type=exec", "--property", "KillMode=process", executable, "--panel-db-restore-plan", planPath); err != nil {
+	handOff := func() {
+		handedOff = true
+		inactive := panelDBRestoreUnitInactive
+		panelOperations.resumeAfterRestoreIf(func() bool {
+			result := ReadPanelDBRestoreStatus(cfg)
+			if result.ID != id || result.Status != "failed" || !result.DatabaseUntouched {
+				return false
+			}
+			_, err := os.Lstat(planPath)
+			return errors.Is(err, os.ErrNotExist) && inactive(unit+".service")
+		})
+	}
+	if err := panelDBRestoreCommand("systemd-run", "--unit", unit, "--collect", "--property", "Type=exec", "--property", "KillMode=process", executable, "--config", configPath, "--panel-db-restore-plan", planPath); err != nil {
+		if current := ReadPanelDBRestoreStatus(cfg); current.ID != id || current.Status != "running" || !panelDBRestoreUnitInactive(unit+".service") {
+			handOff()
+			return PanelDBRestoreStatus{}, fmt.Errorf("无法确认独立恢复任务是否启动，已保留恢复文件: %w", err)
+		}
 		status.Status, status.Message, status.UpdatedAt = "failed", "无法启动独立恢复任务", time.Now().UTC().Format(time.RFC3339)
 		_ = writePanelDBRestoreJSON(plan.StatusPath, status)
 		_ = os.Remove(planPath)
@@ -143,11 +287,21 @@ func StartPanelDBRestore(cfg *config.Config, backupPath string) (PanelDBRestoreS
 	}
 	// The independent unit will stop this process before replacing SQLite. Keep
 	// admission closed even after returning the HTTP response.
-	handedOff = true
+	handOff()
 	return status, nil
 }
 
-func RunPanelDBRestorePlan(planPath string) error {
+func RunPanelDBRestorePlan(cfg *config.Config, planPath string) error {
+	if cfg == nil || !exactAbsolutePath(planPath) || filepath.Dir(planPath) != cfg.Panel.DataDir {
+		return fmt.Errorf("restore plan path does not match the configured data directory")
+	}
+	uid := uint32(os.Geteuid())
+	if err := validateOwnedDirectory(cfg.Panel.DataDir, uid); err != nil {
+		return err
+	}
+	if err := validateOwnedRegularFile(planPath, uid, 0o077); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(planPath)
 	if err != nil {
 		return err
@@ -156,41 +310,101 @@ func RunPanelDBRestorePlan(planPath string) error {
 	if err := json.Unmarshal(data, &plan); err != nil {
 		return err
 	}
-	defer os.Remove(plan.PlanPath)
+	if plan.PlanPath != planPath || plan.PlanPath != filepath.Join(cfg.Panel.DataDir, "panel-db-restore-"+plan.ID+".json") ||
+		plan.StatusPath != PanelDBRestoreStatusPath(cfg) || plan.HealthURL != healthURL(cfg) || plan.DBPath != cfg.SQLite.Path {
+		return fmt.Errorf("restore plan does not match the configured panel")
+	}
+	keepInputs := false
+	replaceAttempted := false
+	defer func() {
+		if !keepInputs || !replaceAttempted {
+			_ = os.Remove(plan.PlanPath)
+			_ = syncDirectory(filepath.Dir(plan.PlanPath))
+		}
+	}()
+	if plan.InputDir != "" {
+		defer func() {
+			if keepInputs {
+				log.Printf("面板数据库恢复文件保留在 %s", plan.InputDir)
+				return
+			}
+			_ = os.Remove(plan.BackupPath)
+			_ = os.Remove(plan.SafeBackup)
+			_ = os.Remove(plan.InputDir)
+		}()
+	}
 
 	fail := func(message string) error {
-		_ = writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "failed", Message: message, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+		keepInputs = true
+		_ = writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, RequestID: plan.RequestID, Status: "failed", Message: message, DatabaseUntouched: !replaceAttempted, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
 		return errors.New(message)
 	}
-	if err := panelDBRestoreCommand("systemctl", "stop", "ols-wpanel"); err != nil {
+	finish := func(status, message string) error {
+		err := writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, RequestID: plan.RequestID, Status: status, Message: message, SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+		if err != nil {
+			keepInputs = true
+		}
+		return err
+	}
+	if err := validatePanelDBRestoreInputs(cfg, plan, uid); err != nil {
+		return fail("恢复输入校验失败，未替换数据库: " + err.Error())
+	}
+	unlock, err := lockPanelDatabase(cfg, syscall.LOCK_EX)
+	if err != nil {
+		return fail("无法取得面板数据库维护锁，未替换数据库: " + err.Error())
+	}
+	defer unlock()
+	if err := panelDBRestoreStopAndWait(panelRollbackStopTimeout); err != nil {
 		return fail("停止面板服务失败，数据库未替换")
 	}
-	if err := replacePanelDBFile(plan.BackupPath, plan.DBPath); err != nil {
-		_ = panelDBRestoreCommand("systemctl", "start", "ols-wpanel")
-		return fail("替换面板数据库失败，已尝试重新启动原面板")
-	}
-	if err := removeSQLiteSidecars(plan.DBPath); err != nil {
-		return fail("数据库已替换，但旧 SQLite 日志文件清理失败；面板保持停止，请人工处理，恢复前安全备份已保留")
+	replaceAttempted = true
+	if err := restoreDBFile(cfg, plan.BackupPath); err != nil {
+		return fail("替换面板数据库失败，面板保持停止，恢复前安全备份已保留: " + err.Error())
 	}
 	if err := panelDBRestoreCommand("systemctl", "start", "ols-wpanel"); err == nil && panelDBRestoreWaitHealth(plan.HealthURL, 60*time.Second) == nil {
-		return writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "success", Message: "面板数据库恢复成功", SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+		return finish("success", "面板数据库恢复成功")
 	}
 
 	// A failed health check does not mean that the restored process has exited.
 	// Never overwrite its database or remove live WAL files unless stop succeeds.
-	if err := panelDBRestoreCommand("systemctl", "stop", "ols-wpanel"); err != nil {
+	if err := panelDBRestoreStopAndWait(panelRollbackStopTimeout); err != nil {
 		return fail("恢复后的面板无法正常启动，且停止服务失败；未覆盖正在使用的数据库，恢复前安全备份已保留，请人工处理")
 	}
-	if err := replacePanelDBFile(plan.SafeBackup, plan.DBPath); err != nil {
-		return fail("恢复后的面板无法正常启动，恢复安全备份也失败，请人工处理")
-	}
-	if err := removeSQLiteSidecars(plan.DBPath); err != nil {
-		return fail("安全备份已复制回去，但旧 SQLite 日志文件清理失败；面板保持停止，请人工处理")
+	if err := restoreDBFile(cfg, plan.SafeBackup); err != nil {
+		return fail("恢复后的面板无法正常启动，恢复安全备份也失败，请人工处理: " + err.Error())
 	}
 	if err := panelDBRestoreCommand("systemctl", "start", "ols-wpanel"); err != nil || panelDBRestoreWaitHealth(plan.HealthURL, 60*time.Second) != nil {
+		if stopErr := panelDBRestoreStopAndWait(panelRollbackStopTimeout); stopErr != nil {
+			return fail("安全备份已复制回去，但无法确认面板已停止，请人工处理: " + stopErr.Error())
+		}
 		return fail("恢复后的面板无法正常启动；安全备份已复制回去，但面板仍未恢复健康，请人工处理")
 	}
-	return writePanelDBRestoreJSON(plan.StatusPath, PanelDBRestoreStatus{ID: plan.ID, Status: "rolled_back", Message: "所选备份恢复失败，已自动恢复操作前的面板数据库", SafeBackupName: filepath.Base(plan.SafeBackup), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
+	return finish("rolled_back", "所选备份恢复失败，已自动恢复操作前的面板数据库")
+}
+
+func validatePanelDBRestoreInputs(cfg *config.Config, plan panelDBRestorePlan, uid uint32) error {
+	dir := plan.InputDir
+	if dir == "" {
+		dir = filepath.Join(cfg.Panel.BackupDir, "panel-db")
+	} else if !exactAbsolutePath(dir) || filepath.Dir(dir) != cfg.Panel.DataDir ||
+		!strings.HasPrefix(filepath.Base(dir), ".panel-db-restore-input-") || plan.BackupPath != filepath.Join(dir, "selected.db") {
+		return fmt.Errorf("restore input directory identity is invalid")
+	}
+	if err := validateOwnedDirectory(dir, uid); err != nil {
+		return err
+	}
+	for _, path := range []string{plan.BackupPath, plan.SafeBackup} {
+		if !exactAbsolutePath(path) || filepath.Dir(path) != dir || path == plan.DBPath {
+			return fmt.Errorf("restore backup path identity is invalid")
+		}
+		if err := validateOwnedRegularFile(path, uid, 0o077); err != nil {
+			return err
+		}
+		if err := database.VerifyPanelDBBackup(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func waitPanelDBRestoreHealth(rawURL string, timeout time.Duration) error {
@@ -205,50 +419,6 @@ func waitPanelDBRestoreHealth(rawURL string, timeout time.Duration) error {
 	return last
 }
 
-func replacePanelDBFile(source, target string) error {
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	tmp := target + ".restore-new"
-	_ = os.Remove(tmp)
-	output, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	ok := false
-	defer func() {
-		_ = output.Close()
-		if !ok {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := io.Copy(output, input); err != nil {
-		return err
-	}
-	if err := output.Sync(); err != nil {
-		return err
-	}
-	if err := output.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		return err
-	}
-	ok = true
-	return nil
-}
-
-func removeSQLiteSidecars(dbPath string) error {
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Remove(dbPath + suffix); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove SQLite %s: %w", suffix, err)
-		}
-	}
-	return nil
-}
-
 func writePanelDBRestoreJSON(path string, value any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -257,9 +427,25 @@ func writePanelDBRestoreJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".panel-db-status-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
 }

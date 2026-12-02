@@ -533,7 +533,7 @@ func backupDependencyPlanningPreferences(installed map[string]string) string {
 func runBackupDependencyReadCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive")
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	output := backupDependencyOutput{maximum: 2 * 1024 * 1024}
 	var stderr backupDependencyOutput
 	cmd.Stdout, cmd.Stderr = &output, &stderr
@@ -565,7 +565,7 @@ func backupDependencyPreflightError(cause error, stdout, stderr string, truncate
 func runBackupDependencyAPT(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "apt-get", args...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	var output backupDependencyOutput
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Run(); err != nil {

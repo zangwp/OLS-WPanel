@@ -22,7 +22,7 @@ func TestCheckRepairConfigPreservesValidFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckRepairConfig() error = %v", err)
 	}
-	if result.Status != "valid" || result.TLSAction != "generate" {
+	if result.Status != "valid" || result.TLSAction != "generate" || result.SQLitePath != filepath.Join(filepath.Dir(path), "panel.db") {
 		t.Fatalf("result = %+v", result)
 	}
 	after, err := os.ReadFile(path)

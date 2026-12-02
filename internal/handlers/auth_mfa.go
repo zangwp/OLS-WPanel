@@ -13,16 +13,12 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/models"
 )
 
-func (h *AuthHandler) securityEvent(c *gin.Context, username, event string) accountsecurity.Event {
-	return accountsecurity.Event{Username: username, Event: event, IP: c.ClientIP(), UserAgent: c.Request.UserAgent()}
-}
-
 func (h *AuthHandler) mfaAudit(c *gin.Context, username string) accountsecurity.MFAAudit {
 	return func(tx *sql.Tx, event string) error {
 		if h.Audit == nil {
 			return errors.New("security audit unavailable")
 		}
-		_, err := h.Audit.RecordTx(c.Request.Context(), tx, h.securityEvent(c, username, event))
+		_, err := h.Audit.RecordTx(c.Request.Context(), tx, requestAuditEvent(c, username, event))
 		return err
 	}
 }

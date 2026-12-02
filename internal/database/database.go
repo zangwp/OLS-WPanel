@@ -9,20 +9,36 @@ import (
 	"time"
 
 	"github.com/zangwp/OLS-WPanel/internal/accountsecurity"
-
-	_ "modernc.org/sqlite"
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 )
 
 var DB *sql.DB
 
 func Open(dbPath string) error {
-	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("failed to create database directory: %w", err)
+	return openPanelDatabase(dbPath, true)
+}
+
+// OpenVerificationDatabase requires an existing panel database. Creating empty
+// tables here could otherwise make an interrupted restore look healthy.
+func OpenVerificationDatabase(dbPath string) error {
+	return openPanelDatabase(dbPath, false)
+}
+
+func openPanelDatabase(dbPath string, allowCreate bool) error {
+	parameters := "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8000)&_pragma=foreign_keys(1)"
+	if allowCreate {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+			return fmt.Errorf("failed to create database directory: %w", err)
+		}
+	} else {
+		info, err := os.Lstat(dbPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("verification requires an existing nonempty SQLite file")
+		}
+		parameters += "&mode=rw"
 	}
 
-	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8000)&_pragma=foreign_keys(1)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqlitefile.Open(dbPath, parameters)
 	if err != nil {
 		return fmt.Errorf("failed to open sqlite: %w", err)
 	}
@@ -51,6 +67,11 @@ func Open(dbPath string) error {
 		return fmt.Errorf("failed to verify foreign keys: got %d, want 1", foreignKeys)
 	}
 
+	if !allowCreate {
+		if err := verifyCorePanelTables(db); err != nil {
+			return err
+		}
+	}
 	DB = db
 	initialized = true
 	return nil
@@ -62,7 +83,7 @@ func RunMigrations() error {
 			if strings.Contains(err.Error(), "duplicate column name") {
 				continue
 			}
-			return fmt.Errorf("migration failed: %w\nSQL: %s", err, stmt[:100])
+			return fmt.Errorf("migration failed: %w\nSQL: %s", err, stmt[:min(len(stmt), 100)])
 		}
 	}
 	// Older wp_update_tasks tables lack batch_id and auto_rollback. Create them before

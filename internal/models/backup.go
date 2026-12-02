@@ -76,7 +76,12 @@ type SiteBackupManifest struct {
 	DBAccountLocked        bool               `json:"db_account_locked"`
 	ReadOnlyMount          bool               `json:"read_only_mount"`
 	MountID                int                `json:"mount_id"`
+	MountUniqueID          uint64             `json:"mount_unique_id,omitempty"`
+	MountBootID            string             `json:"mount_boot_id,omitempty"`
 	MaintenanceVHostSHA256 string             `json:"maintenance_vhost_sha256,omitempty"`
+	ReinstallOriginalInode uint64             `json:"reinstall_original_inode,omitempty"`
+	ReinstallStagedInode   uint64             `json:"reinstall_staged_inode,omitempty"`
+	ReinstallPaused        bool               `json:"reinstall_paused,omitempty"`
 	UpdatedAt              time.Time          `json:"updated_at"`
 }
 

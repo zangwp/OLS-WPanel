@@ -146,23 +146,6 @@ func readSwapStatsFrom(path string) (int64, int64) {
 	return total, total - free
 }
 
-func readLoadAvg() (float64, float64, float64) {
-	data, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0, 0, 0
-	}
-
-	fields := strings.Fields(string(data))
-	if len(fields) < 3 {
-		return 0, 0, 0
-	}
-
-	l1, _ := strconv.ParseFloat(fields[0], 64)
-	l5, _ := strconv.ParseFloat(fields[1], 64)
-	l15, _ := strconv.ParseFloat(fields[2], 64)
-	return l1, l5, l15
-}
-
 func readUptime() int64 {
 	data, err := os.ReadFile("/proc/uptime")
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"sync"
 )
 
 // DefaultBackupDir is the fixed root used by file backups, remote sync, and history backfills.
@@ -54,6 +55,20 @@ type BasicAuthConfig struct {
 	PasswordHash string `json:"password_hash"`
 }
 
+var basicAuthMu sync.RWMutex
+
+func (c *Config) BasicAuthCredentials() BasicAuthConfig {
+	basicAuthMu.RLock()
+	defer basicAuthMu.RUnlock()
+	return c.BasicAuth
+}
+
+func (c *Config) SetBasicAuthCredentials(credentials BasicAuthConfig) {
+	basicAuthMu.Lock()
+	defer basicAuthMu.Unlock()
+	c.BasicAuth = credentials
+}
+
 type PathsConfig struct {
 	WWWRoot            string `json:"www_root"`
 	WWWLogs            string `json:"www_logs"`
@@ -100,6 +115,13 @@ type Config struct {
 }
 
 var AppConfig *Config
+
+func MariaDBRootPassword() string {
+	if AppConfig == nil {
+		return ""
+	}
+	return AppConfig.MariaDB.RootPassword
+}
 
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)

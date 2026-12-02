@@ -394,10 +394,6 @@ function firewallManager(initialTab = 'current') {
             this.portForm.source_mode = preset.sourceMode;
             this.onSourceModeChange();
         },
-        selectedPresetLabel() {
-            const preset = this.portPresets.find(item => item.key === this.selectedPortPreset);
-            return preset ? preset.label : t('firewall.custom_service');
-        },
         onSourceModeChange() {
             if (this.portForm.source_mode === 'current') this.portForm.source = this.portStatus.current_management_ip || '';
             if (this.portForm.source_mode === 'any') this.portForm.source = '';

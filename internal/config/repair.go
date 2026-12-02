@@ -3,7 +3,6 @@ package config
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,17 +12,19 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/zangwp/OLS-WPanel/internal/sqlitefile"
 )
 
 type RepairConfigCheck struct {
-	Status    string   `json:"status"`
-	TLSAction string   `json:"tls_action"`
-	Warnings  []string `json:"warnings,omitempty"`
+	Status     string   `json:"status"`
+	TLSAction  string   `json:"tls_action"`
+	SQLitePath string   `json:"sqlite_path"`
+	DataDir    string   `json:"data_dir"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
-// CheckRepairConfig validates an existing config without changing files,
-// opening SQLite, contacting MariaDB, or starting services.
+// CheckRepairConfig validates an existing config and reads SQLite integrity
+// without migrating the database or starting services.
 func CheckRepairConfig(path string) (*RepairConfigCheck, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -69,7 +70,7 @@ func CheckRepairConfig(path string) (*RepairConfigCheck, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := &RepairConfigCheck{Status: "valid", TLSAction: tlsAction}
+	result := &RepairConfigCheck{Status: "valid", TLSAction: tlsAction, SQLitePath: cfg.SQLite.Path, DataDir: cfg.Panel.DataDir}
 	if tlsWarning != "" {
 		result.Warnings = []string{tlsWarning}
 	}
@@ -81,7 +82,7 @@ func checkRepairSQLite(path string) error {
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("sqlite_invalid")
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+	db, err := sqlitefile.Open(path, sqlitefile.ReadOnlyQuery)
 	if err != nil {
 		return errors.New("sqlite_invalid")
 	}

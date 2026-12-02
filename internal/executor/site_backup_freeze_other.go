@@ -17,9 +17,9 @@ func stopSiteBackupUserProcesses(context.Context, *models.Website) error {
 func ensureSiteBackupUserStopped(context.Context, *models.Website) error {
 	return errors.New("整站受控停写仅支持 Linux")
 }
-func mountSiteBackupReadOnly(string) (int, error) {
-	return 0, errors.New("整站只读挂载仅支持 Linux")
+func mountSiteBackupReadOnly(string, func(uint64, string) error) error {
+	return errors.New("整站只读挂载仅支持 Linux")
 }
-func unmountSiteBackupReadOnly(string, int) error {
+func unmountSiteBackupReadOnly(string, int, uint64, string) error {
 	return errors.New("整站只读挂载仅支持 Linux")
 }

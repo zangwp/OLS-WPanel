@@ -45,24 +45,48 @@ func TestMaintenanceStartupPrecedesSiteWriters(t *testing.T) {
 	if positions["AutoDeployPluginUpdates"] != token.NoPos {
 		t.Fatal("retired Optimizer must not be automatically deployed on startup")
 	}
-	// Ensure the recovery is guarded out of administrative/backup CLI paths.
-	guarded := false
-	ast.Inspect(file, func(node ast.Node) bool {
-		branch, ok := node.(*ast.IfStmt)
-		if !ok || !(branch.Body.Pos() < start && start < branch.Body.End()) {
-			return true
-		}
-		flags := map[string]bool{}
-		ast.Inspect(branch.Cond, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				flags[id.Name] = true
+	// Every scheduled or administrative invocation returns before schema
+	// migrations, daemon recovery, and the creation of the task queue.
+	for _, flag := range []string{"resetAdmin", "refreshWhitelist", "unbanAll", "fileBackup", "runAutoBackup", "runScheduledCron"} {
+		found := false
+		ast.Inspect(file, func(node ast.Node) bool {
+			branch, ok := node.(*ast.IfStmt)
+			if !ok || branch.End() >= positions["RunMigrations"] {
+				return true
 			}
+			if len(branch.Body.List) == 0 {
+				return true
+			}
+			if _, ok := branch.Body.List[len(branch.Body.List)-1].(*ast.ReturnStmt); !ok {
+				return true
+			}
+			ast.Inspect(branch.Cond, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == flag {
+					found = true
+				}
+				return true
+			})
 			return true
 		})
-		guarded = flags["resetAdmin"] && flags["refreshWhitelist"] && flags["unbanAll"] && flags["fileBackup"] && flags["runAutoBackup"]
+		if !found {
+			t.Errorf("--%s must return before daemon initialization", flag)
+		}
+	}
+	var barrier token.Pos
+	ast.Inspect(file, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "waitForPanelAcceptance" {
+				barrier = call.Pos()
+			}
+		}
 		return true
 	})
-	if !guarded {
-		t.Fatal("CLI tasks must not start restart recovery")
+	if barrier == token.NoPos || barrier >= start || positions["SetupRouterForStartup"] >= barrier {
+		t.Fatal("pending candidates must prepare the health route and wait for acceptance before restoring locks or claiming any work")
+	}
+	for _, name := range []string{"PrepareUpgrades", "SetupRouterForStartup"} {
+		if positions[name] == token.NoPos || positions[name] >= barrier {
+			t.Errorf("%s must precede maintenance health checks", name)
+		}
 	}
 }

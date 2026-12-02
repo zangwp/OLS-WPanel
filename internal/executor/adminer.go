@@ -3,7 +3,11 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -15,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +45,9 @@ var adminerPHP []byte
 
 //go:embed assets/adminer-runner/index.php
 var adminerIndexPHP []byte
+
+//go:embed assets/adminer-runner/router.php
+var adminerRouterPHP []byte
 
 // maxAdminerInstances caps how many websites can have Adminer enabled at the
 // same time. Each instance is its own "php -S" process, temp directory and
@@ -82,14 +90,16 @@ func (b *syncBuffer) String() string {
 // maxAdminerInstances) so admins can manage several websites' databases
 // concurrently.
 type adminerInstance struct {
-	cmd        *exec.Cmd
-	runtimeDir string
-	backend    *url.URL
-	siteID     int
-	domain     string
-	dbName     string
-	expiresAt  time.Time
-	timer      *time.Timer
+	cmd         *exec.Cmd
+	processInfo os.FileInfo
+	runtimeDir  string
+	backend     *url.URL
+	proxySecret string
+	siteID      int
+	domain      string
+	dbName      string
+	expiresAt   time.Time
+	timer       *time.Timer
 }
 
 type adminerManager struct {
@@ -102,13 +112,25 @@ var GlobalAdminer = &adminerManager{instances: make(map[int]*adminerInstance)}
 var wpConfigDefinePattern = regexp.MustCompile(`(?m)define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)")\s*\)\s*;`)
 
 func ReadWebsiteDatabasePassword(site *models.Website) (string, error) {
-	if site == nil || site.SiteType != "wordpress" {
-		return "", errors.New("database password is required")
-	}
-	data, err := os.ReadFile(filepath.Join(site.WebRoot, "wp-config.php"))
+	data, err := readWebsiteWPConfig(site)
 	if err != nil {
-		return "", fmt.Errorf("read wp-config.php: %w", err)
+		return "", err
 	}
+	return parseWebsiteDBPassword(data)
+}
+
+func readWebsiteWPConfig(site *models.Website) ([]byte, error) {
+	if site == nil || site.SiteType != "wordpress" {
+		return nil, errors.New("WordPress site is required")
+	}
+	data, err := readSiteWPConfig(site.WebRoot)
+	if err != nil {
+		return nil, fmt.Errorf("read wp-config.php: %w", err)
+	}
+	return data, nil
+}
+
+func parseWebsiteDBPassword(data []byte) (string, error) {
 	m := wpConfigDefinePattern.FindSubmatch(data)
 	if len(m) != 3 {
 		return "", errors.New("DB_PASSWORD was not found in wp-config.php")
@@ -144,7 +166,7 @@ func validateAdminerCredentials(site *models.Website, password string, cfg *conf
 // adminerReadinessClient bounds each individual poll request in Enable so a
 // backend that accepts the TCP connection but never responds can't stall
 // startup past the overall readiness deadline.
-var adminerReadinessClient = &http.Client{Timeout: 500 * time.Millisecond}
+var adminerReadinessClient = &http.Client{Timeout: 500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func (m *adminerManager) Enable(site *models.Website, password string, duration time.Duration, cfg *config.Config) (AdminerStatus, error) {
 	if password == "" {
@@ -178,6 +200,18 @@ func (m *adminerManager) Enable(site *models.Website, password string, duration 
 		cleanup()
 		return AdminerStatus{}, fmt.Errorf("write Adminer launcher: %w", err)
 	}
+	routerPath := filepath.Join(runtimeDir, "router.php")
+	if err := os.WriteFile(routerPath, adminerRouterPHP, 0600); err != nil {
+		cleanup()
+		return AdminerStatus{}, fmt.Errorf("write Adminer router: %w", err)
+	}
+	var random [64]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		cleanup()
+		return AdminerStatus{}, err
+	}
+	secret, challenge := hex.EncodeToString(random[:32]), hex.EncodeToString(random[32:])
+	proof := adminerProxyProof(secret, "ready:", challenge)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -192,14 +226,19 @@ func (m *adminerManager) Enable(site *models.Website, password string, duration 
 		secureCookie = "1"
 	}
 
-	cmd := exec.Command(LSPHPBinaryPath(), "-d", "expose_php=0", "-d", "display_errors=0", "-S", address, "-t", runtimeDir)
-	cmd.Env = append(os.Environ(),
+	cmd := exec.Command(LSPHPBinaryPath(), "-d", "expose_php=0", "-d", "display_errors=0", "-S", address, "-t", runtimeDir, routerPath)
+	// Match the PHP process owning the listening and accepted sockets.
+	environment := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "PHP_CLI_SERVER_WORKERS=")
+	})
+	cmd.Env = append(environment,
 		"OLS_WPANEL_ADMINER_SERVER="+cfg.MariaDB.Host+":"+strconv.Itoa(cfg.MariaDB.Port),
 		"OLS_WPANEL_ADMINER_USER="+site.DBUser,
 		"OLS_WPANEL_ADMINER_PASSWORD="+password,
 		"OLS_WPANEL_ADMINER_DATABASE="+site.DBName,
 		"OLS_WPANEL_ADMINER_SITE_ID="+strconv.Itoa(site.ID),
 		"OLS_WPANEL_ADMINER_SECURE_COOKIE="+secureCookie,
+		"OLS_WPANEL_ADMINER_PROXY_SECRET="+secret,
 	)
 	stderr := &syncBuffer{}
 	cmd.Stderr = stderr
@@ -207,20 +246,35 @@ func (m *adminerManager) Enable(site *models.Website, password string, duration 
 		cleanup()
 		return AdminerStatus{}, fmt.Errorf("start Adminer: %w", err)
 	}
+	processInfo, err := os.Stat(adminerProcPath(cmd.Process.Pid))
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		cleanup()
+		return AdminerStatus{}, fmt.Errorf("inspect Adminer process: %w", err)
+	}
 
 	backend, _ := url.Parse("http://" + address)
 	siteID := site.ID
 	inst := &adminerInstance{
-		cmd:        cmd,
-		runtimeDir: runtimeDir,
-		backend:    backend,
-		siteID:     siteID,
-		domain:     site.Domain,
-		dbName:     site.DBName,
+		cmd:         cmd,
+		processInfo: processInfo,
+		runtimeDir:  runtimeDir,
+		backend:     backend,
+		proxySecret: secret,
+		siteID:      siteID,
+		domain:      site.Domain,
+		dbName:      site.DBName,
 	}
 	if duration > 0 {
 		inst.expiresAt = time.Now().Add(duration)
-		inst.timer = time.AfterFunc(duration, func() { m.Disable(siteID) })
+		inst.timer = time.AfterFunc(duration, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.instances[siteID] == inst {
+				m.stopLocked(siteID)
+			}
+		})
 	}
 	m.instances[siteID] = inst
 
@@ -240,10 +294,12 @@ func (m *adminerManager) Enable(site *models.Website, password string, duration 
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, requestErr := adminerReadinessClient.Get(backend.String())
+		check := &http.Request{Method: http.MethodGet, URL: backend, Header: make(http.Header)}
+		check.Header.Set("X-OLS-Adminer-Ready", challenge)
+		resp, requestErr := adminerReadinessClient.Do(check)
 		if requestErr == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode < 500 {
+			if resp.StatusCode == http.StatusNoContent && hmac.Equal([]byte(resp.Header.Get("X-OLS-Adminer-Proof")), []byte(proof)) {
 				return m.statusLocked(siteID), nil
 			}
 		}
@@ -332,11 +388,99 @@ func (m *adminerManager) ServeHTTP(siteID int, w http.ResponseWriter, r *http.Re
 		http.NotFound(w, r)
 		return
 	}
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		http.Error(w, "Adminer backend unavailable", http.StatusBadGateway)
+		return
+	}
+	nonce := hex.EncodeToString(random[:])
 	proxy := httputil.NewSingleHostReverseProxy(backend)
+	transport := &http.Transport{DialContext: inst.dialBackend, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	proxy.Transport = transport
 	original := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		original(req)
 		req.URL.Path = "/"
+		req.URL.RawPath = ""
+		req.Header.Del("Authorization")
+		req.Header.Del("X-CSRF-Token")
+		req.Header.Del("X-OLS-Adminer-Ready")
+		req.Header.Set("X-OLS-Adminer-Nonce", nonce)
+		req.Header.Set("X-OLS-Adminer-Proxy", adminerProxyProof(inst.proxySecret, "request:", nonce))
+		cookies := req.Cookies()
+		req.Header.Del("Cookie")
+		for _, cookie := range cookies {
+			if strings.HasPrefix(cookie.Name, "adminer_") {
+				req.AddCookie(cookie)
+			}
+		}
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		proof := resp.Header.Get("X-OLS-Adminer-Proof")
+		if !hmac.Equal([]byte(proof), []byte(adminerProxyProof(inst.proxySecret, "response:", nonce))) {
+			return errors.New("Adminer backend response authentication failed")
+		}
+		resp.Header.Del("X-OLS-Adminer-Proof")
+		return nil
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+func adminerProcPath(pid int) string {
+	return filepath.Join("/proc", strconv.Itoa(pid))
+}
+
+// Authenticate the accepted TCP socket before HTTP sends cookies, queries or SQL.
+// Keeping that same connection prevents a listener replacing the port mid-request.
+func (i *adminerInstance) dialBackend(ctx context.Context, network, address string) (net.Conn, error) {
+	if i.cmd == nil || i.cmd.Process == nil || i.processInfo == nil || i.backend == nil || address != i.backend.Host {
+		return nil, errors.New("invalid Adminer backend identity")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if err := i.verifyBackendConnection(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (i *adminerInstance) verifyBackendConnection(ctx context.Context, conn net.Conn) error {
+	identity, err := panelHealthConnectionFromConn(conn)
+	if err != nil {
+		return err
+	}
+	pid := i.cmd.Process.Pid
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		current, err := os.Stat(adminerProcPath(pid))
+		if err != nil || !os.SameFile(i.processInfo, current) {
+			return errors.New("Adminer backend process identity changed")
+		}
+		// PHP may not have accepted the just-connected socket yet.
+		if err := verifyProcessOwnsHealthConnection("/proc", pid, identity); err == nil {
+			current, err := os.Stat(adminerProcPath(pid))
+			if err != nil || !os.SameFile(i.processInfo, current) {
+				return errors.New("Adminer backend process identity changed")
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cannot verify Adminer backend socket ownership: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func adminerProxyProof(secret, purpose, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(purpose + nonce))
+	return hex.EncodeToString(mac.Sum(nil))
 }

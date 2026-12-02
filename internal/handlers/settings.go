@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -692,19 +694,6 @@ func selectNTPTimeSyncUnit(ctx context.Context) (string, error) {
 }
 
 // systemdUnitExists excludes missing or masked units, which cannot be restarted.
-func systemdUnitExists(unit string) bool {
-	out, err := exec.Command("systemctl", "list-unit-files", unit).Output()
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == unit && fields[1] != "masked" && fields[1] != "masked-runtime" {
-			return true
-		}
-	}
-	return false
-}
 
 func getTimezone() string {
 	out, _ := exec.Command("bash", "-c", "timedatectl show --property=Timezone --value 2>/dev/null").CombinedOutput()
@@ -889,30 +878,6 @@ func formatFileSize(size int64) string {
 	}
 }
 
-func updateConfigValue(configPath, section, key, value string) error {
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("读取配置文件失败")
-	}
-	var cfg map[string]map[string]interface{}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("解析配置文件失败")
-	}
-	sec, ok := cfg[section]
-	if !ok {
-		return fmt.Errorf("配置段 %s 不存在", section)
-	}
-	sec[key] = value
-	newData, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("序列化配置失败")
-	}
-	if err := os.WriteFile(configPath, newData, 0600); err != nil {
-		return fmt.Errorf("写入配置文件失败")
-	}
-	return nil
-}
-
 // ============================================================
 // Panel database backups.
 // ============================================================
@@ -953,11 +918,18 @@ func (h *SettingsHandler) CreateDBBackup(c *gin.Context) {
 
 func (h *SettingsHandler) RestoreDBBackup(c *gin.Context) {
 	var req struct {
-		Filename string `json:"filename"`
+		Filename  string `json:"filename"`
+		RequestID string `json:"request_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Filename == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("请选择要恢复的备份"))
 		return
+	}
+	if req.RequestID != "" {
+		if _, err := hex.DecodeString(req.RequestID); err != nil || len(req.RequestID) != 32 {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse("恢复请求标识无效，请刷新设置页面后重试"))
+			return
+		}
 	}
 
 	cfg := config.AppConfig
@@ -969,24 +941,13 @@ func (h *SettingsHandler) RestoreDBBackup(c *gin.Context) {
 		return
 	}
 
-	if verr := database.VerifyDBBackup(backupPath); verr != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("备份文件校验失败，无法恢复: "+verr.Error()))
-		return
-	}
-
-	backupVersion, err := database.DBBackupSchemaVersion(backupPath)
+	status, err := executor.StartPanelDBRestore(cfg, h.configPath(), backupPath, req.RequestID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("读取备份版本失败: "+err.Error()))
-		return
-	}
-	if backupVersion != "" && executor.CompareVersions(backupVersion, database.LatestVersion()) > 0 {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse("该备份来自更高版本的 OLS WPanel，当前版本无法安全恢复"))
-		return
-	}
-
-	status, err := executor.StartPanelDBRestore(cfg, backupPath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse(err.Error()))
+		code := http.StatusInternalServerError
+		if errors.Is(err, executor.ErrInvalidPanelDBRestoreBackup) {
+			code = http.StatusBadRequest
+		}
+		c.JSON(code, models.ErrorResponse(err.Error()))
 		return
 	}
 
@@ -997,7 +958,8 @@ func (h *SettingsHandler) RestoreDBBackup(c *gin.Context) {
 }
 
 func (h *SettingsHandler) GetDBRestoreStatus(c *gin.Context) {
-	c.JSON(http.StatusOK, models.SuccessResponse(executor.ReconcilePanelDBRestoreStatus(config.AppConfig)))
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, models.SuccessResponse(executor.PanelDBRestoreStatusForUI(config.AppConfig)))
 }
 
 func (h *SettingsHandler) DeleteDBBackup(c *gin.Context) {

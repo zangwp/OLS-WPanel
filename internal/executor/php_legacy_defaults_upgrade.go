@@ -25,10 +25,10 @@ func UpgradeLegacyPHPMaxInputVars() error {
 	}
 
 	content := string(data)
-	if findIniValue(content, "max_input_vars") != "2000" {
+	if PHPIniValue(content, "max_input_vars") != "2000" {
 		return nil
 	}
 
-	next := setIniValue(content, "max_input_vars", "10000")
+	next := SetPHPIniValue(content, "max_input_vars", "10000")
 	return os.WriteFile(path, []byte(next), 0644)
 }

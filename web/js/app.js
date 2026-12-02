@@ -80,7 +80,7 @@ function renderSafeMarkdown(value) {
 function api(path, options = {}) {
     const prefix = document.body.dataset.panelPrefix || '';
     const url = prefix + '/api' + path;
-    const { silent = false, suppressToast = false, allowAuthFailure = false, timeout = 0, ...fetchOptions } = options;
+    const { silent = false, suppressToast = false, allowAuthFailure = false, waitForPanelRestart = false, timeout = 0, ...fetchOptions } = options;
     let timeoutID = null;
     let externalAbortHandler = null;
     let timedOut = false;
@@ -127,7 +127,7 @@ function api(path, options = {}) {
             // Missing/expired sessions still redirect even when opted in.
             const stepUpFailure = allowAuthFailure && ['mfa_invalid_code', 'mfa_invalid_password'].includes(data?.error_code);
             if (resp.status === 401 && path !== '/auth/login' && !stepUpFailure) {
-                window.location.href = prefix + '/login';
+                if (!(waitForPanelRestart && (path === '/update/status' || path === '/update/do'))) window.location.href = prefix + '/login';
                 const err = new Error(t('auth.session_expired'));
                 err.status = resp.status;
                 throw err;
@@ -146,7 +146,8 @@ function api(path, options = {}) {
             }
             if (!resp.ok) {
                 console.error('API error:', resp.status, data);
-                const err = new Error(data.message || 'Request failed (' + resp.status + ')');
+                const err = new Error(data?.message || 'Request failed (' + resp.status + ')');
+                err.applicationRejected = data?.success === false;
                 err.status = resp.status;
                 if (data.error_code) err.code = data.error_code;
                 if (data.conflicts) err.conflicts = data.conflicts;
@@ -179,6 +180,7 @@ function api(path, options = {}) {
             if (err.conflicts) displayErr.conflicts = err.conflicts;
             if (err.code) displayErr.code = err.code;
             if (err.details) displayErr.details = err.details;
+            if (err.applicationRejected) displayErr.applicationRejected = true;
             if (Number.isInteger(err.status)) displayErr.status = err.status;
             if (message !== t('auth.session_expired') && !displayErr.conflicts && !silent && !suppressToast) {
                 console.error('Fetch failed:', err.message, 'URL:', url);

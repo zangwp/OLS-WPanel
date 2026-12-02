@@ -135,14 +135,17 @@ func main() {
 			log.Fatalf("OLS WPanel更新守护身份校验失败: %v", err)
 		}
 		if err := database.Open(cfg.SQLite.Path); err != nil {
-			log.Fatalf("打开数据库失败: %v", err)
+			log.Printf("更新守护无法打开数据库，仍将尝试恢复: %v", err)
 		}
 		defer database.Close()
 		if err := executor.SignalUpdateWatchdogReady(cfg, *configPath, *updateWatchdog); err != nil {
 			_ = database.Close()
 			log.Fatalf("更新守护就绪握手失败: %v", err)
 		}
-		executor.RunUpdateWatchdog(cfg, *configPath, *updateWatchdog)
+		if err := executor.RunUpdateWatchdog(cfg, *configPath, *updateWatchdog); err != nil {
+			_ = database.Close()
+			log.Fatalf("更新守护未能完成: %v", err)
+		}
 		return
 	}
 	if err := executor.ValidateRuntimeDistributionIdentity(cfg.Systemd.BinaryPath, cfg.Paths.CronFile); err != nil {
@@ -157,11 +160,29 @@ func main() {
 		return
 	}
 	if *panelDBRestorePlan != "" {
-		if err := executor.RunPanelDBRestorePlan(*panelDBRestorePlan); err != nil {
+		if err := executor.RunPanelDBRestorePlan(cfg, *panelDBRestorePlan); err != nil {
 			log.Printf("面板数据库恢复失败: %v", err)
 			os.Exit(1)
 		}
 		return
+	}
+	shortLivedDBUser := *vpsTool != "" || *recordFail2banIP != "" || *unbanFail2banIP != "" || *runScheduledCron > 0 ||
+		*resetAdmin || *refreshWhitelist || *unbanAll || *fileBackup != "" || *runAutoBackup
+	pendingMaintenancePlan := ""
+	if shortLivedDBUser {
+		releaseDB, err := executor.AcquirePanelDBWriter(cfg)
+		if err != nil {
+			log.Fatalf("面板数据库操作无法开始: %v", err)
+		}
+		defer releaseDB()
+	} else {
+		pendingMaintenancePlan = executor.PendingPanelInstallRepairPath(cfg)
+		if pendingMaintenancePlan == "" {
+			pendingMaintenancePlan = executor.ResumePendingPanelUpdate(cfg, *configPath, Version)
+		}
+		if pendingMaintenancePlan == "" {
+			pendingMaintenancePlan = executor.PendingPanelDBRestorePath(cfg)
+		}
 	}
 	if *vpsTool != "" {
 		if err := runVPSCLI(cfg, *vpsTool, *vpsValue); err != nil {
@@ -170,11 +191,16 @@ func main() {
 		return
 	}
 	if *recordFail2banIP != "" || *unbanFail2banIP != "" {
-		handleFail2banCLI(*configPath, *recordFail2banIP, *unbanFail2banIP, *banJail, *banTime, *banCount, *banRestored)
+		handleFail2banCLI(cfg, *recordFail2banIP, *unbanFail2banIP, *banJail, *banTime, *banCount, *banRestored)
 		return
 	}
 
-	if err := database.Open(cfg.SQLite.Path); err != nil {
+	if pendingMaintenancePlan != "" {
+		err = database.OpenVerificationDatabase(cfg.SQLite.Path)
+	} else {
+		err = database.Open(cfg.SQLite.Path)
+	}
+	if err != nil {
 		log.Fatalf("打开数据库失败: %v", err)
 	}
 	defer database.Close()
@@ -190,45 +216,12 @@ func main() {
 		return
 	}
 
-	if err := database.RunMigrations(); err != nil {
-		log.Fatalf("数据库迁移失败: %v", err)
-	}
-	// Update the plugin package before migrations copy it to sites.
-	executor.EnsureCacheHelperPlugin(web.PluginFS)
-	if err := database.RunUpgrades(); err != nil {
-		log.Fatalf("数据库升级失败: %v", err)
-	}
-	// Short CLI tasks must not reclaim maintenance windows owned by the main process.
-	if !*resetAdmin && !*refreshWhitelist && !*unbanAll && *fileBackup == "" && !*runAutoBackup {
-		maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
-		defer stopMaintenance()
-		// Start restores locks synchronously before site writes and workers begin.
-		if err := executor.DefaultMaintenanceManager().Start(maintenanceCtx); err != nil {
-			log.Printf("维护窗口启动恢复未完成（相关网站将保持写操作门禁并自动重试）: %v", err)
-		}
-	}
-	// Optimizer is retired; existing installations are migrated explicitly from Website Details.
-	// Restore maintenance windows before starting asynchronous plugin installation.
-	executor.GoSafe(executor.EnsurePHPExifExtension)
-	executor.GoSafe(executor.EnsureImageBatchBinaries)
-	aiDevelopmentService := executor.NewAIDevelopmentAccessService(database.GetDB())
-	if err := aiDevelopmentService.ReconcilePending(context.Background()); err != nil {
-		log.Printf("AI 开发授权中间状态恢复失败（相关网站将继续保持操作门禁）: %v", err)
-	}
-	executor.ResetStuckImageOptimizationJobs()
-	executor.FinalizePendingPanelUpdate(cfg, *configPath, Version)
-	executor.SetAIDevelopmentPanelVersion(Version)
-	if err := aiDevelopmentService.RefreshEnabledHandoffs(context.Background()); err != nil {
-		log.Printf("AI 开发服务器交接文档刷新失败: %v", err)
-	}
-
 	if *resetAdmin {
 		resetAllAdmin(cfg, *configPath)
 		return
 	}
 
 	if *refreshWhitelist {
-		executor.InitQueue(cfg)
 		result := executor.RunWhitelistRefresh()
 		if exitCode := writeWhitelistRefreshCLIResult(os.Stderr, result.Success, result.Message); exitCode != 0 {
 			os.Exit(exitCode)
@@ -265,6 +258,78 @@ func main() {
 	if *runAutoBackup {
 		executor.RunAutoBackup()
 		return
+	}
+
+	if err := database.RunMigrations(); err != nil {
+		log.Fatalf("数据库迁移失败: %v", err)
+	}
+	completeUpgrades := func() {
+		executor.EnsureCacheHelperPlugin(web.PluginFS)
+		if err := database.RunUpgrades(); err != nil {
+			log.Fatalf("数据库升级失败: %v", err)
+		}
+	}
+	if pendingMaintenancePlan == "" {
+		completeUpgrades()
+	} else if err := database.PrepareUpgrades(); err != nil {
+		log.Fatalf("维护期间数据库升级失败: %v", err)
+	}
+	ready := make(chan struct{})
+	r, closeAccountSecurity := router.SetupRouterForStartup(cfg, web.TemplatesFS, web.StaticFS, Version, *configPath, ready)
+	defer closeAccountSecurity()
+	port, useTLS := executor.PanelListenEndpoint(cfg)
+	if port == 0 {
+		log.Fatal("面板监听端口配置无效")
+	}
+	server := newPanelHTTPServer(fmt.Sprintf(":%d", port), gatePanelStartupHTTP(ready, pendingMaintenancePlan != "", r))
+	if useTLS {
+		if err := executor.InitializePanelCertificate(cfg.Panel.TLSCertPath, cfg.Panel.TLSKeyPath); err != nil {
+			log.Fatalf("载入面板 TLS 证书失败: %v", err)
+		}
+		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: executor.GetPanelCertificate}
+	}
+	serverErr := make(chan error, 1)
+	go func() {
+		if useTLS {
+			log.Printf("%s 启动于端口 %d (HTTPS)", config.ProductName, port)
+			serverErr <- server.ListenAndServeTLS("", "")
+			return
+		}
+		log.Printf("%s 启动于端口 %d（HTTP，未配置TLS）", config.ProductName, port)
+		serverErr <- server.ListenAndServe()
+	}()
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	defer server.Close()
+
+	if pendingMaintenancePlan != "" {
+		if err := waitForPanelAcceptance(ctx, pendingMaintenancePlan, serverErr, time.Second); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			log.Fatalf("面板验收期间服务退出: %v", err)
+		}
+		completeUpgrades()
+	}
+	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
+	defer stopMaintenance()
+	// Start restores locks synchronously before site writes and workers begin.
+	if err := executor.DefaultMaintenanceManager().Start(maintenanceCtx); err != nil {
+		log.Printf("维护窗口启动恢复未完成（相关网站将保持写操作门禁并自动重试）: %v", err)
+	}
+	// Optimizer is retired; existing installations are migrated explicitly from Website Details.
+	// Restore maintenance windows before starting asynchronous plugin installation.
+	executor.GoSafe(executor.EnsurePHPExifExtension)
+	executor.GoSafe(executor.EnsureImageBatchBinaries)
+	aiDevelopmentService := executor.NewAIDevelopmentAccessService(database.GetDB())
+	if err := aiDevelopmentService.ReconcilePending(context.Background()); err != nil {
+		log.Printf("AI 开发授权中间状态恢复失败（相关网站将继续保持操作门禁）: %v", err)
+	}
+	executor.ResetStuckImageOptimizationJobs()
+	executor.SetAIDevelopmentPanelVersion(Version)
+	if err := aiDevelopmentService.RefreshEnabledHandoffs(context.Background()); err != nil {
+		log.Printf("AI 开发服务器交接文档刷新失败: %v", err)
 	}
 
 	seedAdminUser(cfg)
@@ -328,6 +393,11 @@ func main() {
 	if err := executor.EnsureOLSWebAdminConfigReadAccess(); err != nil {
 		log.Printf("OpenLiteSpeed WebAdmin configuration read access: %v", err)
 	}
+	if installed, err := executor.EnsureOLSUploadCleanupProtection(cfg.Paths.OLSMainConfig, cfg.Paths.OLSManagedConfig); err != nil {
+		log.Printf("OpenLiteSpeed 上传缓冲目录清理例外配置失败: %v", err)
+	} else if installed {
+		log.Println("已配置 OpenLiteSpeed 上传缓冲目录清理例外")
+	}
 	executor.EnsureOperationLogRetention()
 	executor.EnsureAllSiteLogrotateConfigs()
 	// WordPress safety baseline (idempotent, only writes if not present)
@@ -385,12 +455,6 @@ func main() {
 		}
 	}()
 
-	r, closeAccountSecurity := router.SetupRouterWithCleanup(cfg, web.TemplatesFS, web.StaticFS, Version, *configPath)
-	defer closeAccountSecurity()
-	port, useTLS := executor.PanelListenEndpoint(cfg)
-	if port == 0 {
-		log.Fatal("面板监听端口配置无效")
-	}
 	wpAccessContext, stopWPAccessBroker := context.WithCancel(context.Background())
 	defer stopWPAccessBroker()
 	wpAccessBroker, wpAccessErr := handlers.StartWPPanelAccessBroker(wpAccessContext)
@@ -399,30 +463,13 @@ func main() {
 	} else {
 		defer wpAccessBroker.Close()
 	}
-	server := newPanelHTTPServer(fmt.Sprintf(":%d", port), r)
-	serverErr := make(chan error, 1)
-	go func() {
-		if useTLS {
-			if err := executor.InitializePanelCertificate(cfg.Panel.TLSCertPath, cfg.Panel.TLSKeyPath); err != nil {
-				serverErr <- err
-				return
-			}
-			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: executor.GetPanelCertificate}
-			executor.StartPanelCertificateRenewal(cfg)
-			log.Printf("%s 启动于端口 %d (HTTPS)", config.ProductName, port)
-			serverErr <- server.ListenAndServeTLS("", "")
-			return
-		}
-		log.Printf("%s 启动于端口 %d（HTTP，未配置TLS）", config.ProductName, port)
-		serverErr <- server.ListenAndServe()
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(quit)
+	if useTLS {
+		executor.StartPanelCertificateRenewal(cfg)
+	}
+	close(ready)
 	var serveErr error
 	select {
-	case <-quit:
+	case <-ctx.Done():
 		log.Println("正在关闭面板...")
 		executor.ClosePanelOperationAdmission()
 		executor.StopAlertMonitor()
@@ -511,18 +558,11 @@ func stopWPCoreUpdateWorker(worker wpCoreUpdateWorkerLifecycle, timeout time.Dur
 	return worker.Stop(ctx)
 }
 
-func handleFail2banCLI(configPath, recordIP, unbanRecordIP, jail string, banTime, banCount int, restored bool) {
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		log.Fatalf("加载配置失败: %v", err)
-	}
+func handleFail2banCLI(cfg *config.Config, recordIP, unbanRecordIP, jail string, banTime, banCount int, restored bool) {
 	if err := database.Open(cfg.SQLite.Path); err != nil {
 		log.Fatalf("打开数据库失败: %v", err)
 	}
 	defer database.Close()
-	if err := database.RunMigrations(); err != nil {
-		log.Fatalf("数据库迁移失败: %v", err)
-	}
 	if recordIP != "" {
 		if err := executor.RecordFail2banBan(recordIP, jail, banTime, banCount, restored); err != nil {
 			log.Fatalf("Fail2ban 封禁记录失败: %v", err)

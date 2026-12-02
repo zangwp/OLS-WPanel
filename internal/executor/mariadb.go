@@ -25,7 +25,7 @@ import (
 var mysqlIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 var (
-	runMariaDBManagementCommand      = exec.Command
+	runMariaDBManagementCommand      = exec.CommandContext
 	runMariaDBSizeCommand            = exec.CommandContext
 	mariaDBSizeReadTimeout           = 5 * time.Second
 	runMariaDBPasswordCommand        = exec.CommandContext
@@ -57,24 +57,34 @@ func wpOptionsTableName(tablePrefix string) (string, error) {
 }
 
 func runMySQL(rootPassword string, args ...string) error {
-	cmd := runMariaDBManagementCommand(mariaDBClient(), args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := runMariaDBManagementCommand(ctx, mariaDBClient(), args...)
 	cmd.Env = append(os.Environ(), "MYSQL_PWD="+rootPassword)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("MariaDB 管理命令超时，执行结果未确认: %w", ctx.Err())
+		}
 		return fmt.Errorf("mysql: %s", stderr.String())
 	}
 	return nil
 }
 
 func runMySQLInput(rootPassword, input string, args ...string) error {
-	cmd := runMariaDBManagementCommand(mariaDBClient(), args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := runMariaDBManagementCommand(ctx, mariaDBClient(), args...)
 	cmd.Env = append(os.Environ(), "MYSQL_PWD="+rootPassword)
 	cmd.Stdin = strings.NewReader(input)
 	// Account-creation statements contain credentials. Client diagnostics can
 	// echo the input SQL, so retain the process error without exposing stderr.
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("MariaDB 管理命令超时，执行结果未确认: %w", ctx.Err())
+		}
 		return fmt.Errorf("mysql: %w", err)
 	}
 	return nil
@@ -102,7 +112,7 @@ func GetMariaDBDatabaseSizes(cfg *config.Config) (map[string]int64, error) {
 	defer cancel()
 	cmd := runMariaDBSizeCommand(ctx, mariaDBClient(), databaseImportClientArgs(cfg.MariaDB.RootUser, "-B", "-N", "-e", query)...)
 	cmd.Env = databaseImportEnvironment(cfg.MariaDB.RootPassword)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -138,27 +148,31 @@ func createMariaDBDatabase(dbName, dbUser, dbPassword string, cfg *config.Config
 	dbUser = strings.ReplaceAll(dbUser, "'", "''")
 
 	if err := runMySQL(cfg.MariaDB.RootPassword, "-u", cfg.MariaDB.RootUser, "-e",
-		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName)); err != nil {
+		fmt.Sprintf("CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName)); err != nil {
 		return err
 	}
 
-	// Recreate the user so an existing account cannot retain an outdated password.
-	runMySQL(cfg.MariaDB.RootPassword, "-u", cfg.MariaDB.RootUser, "-e",
-		fmt.Sprintf("DROP USER IF EXISTS '%s'@'localhost'", dbUser))
 	// Use the same literal-password handling as ALTER USER, and disable client
 	// commands for stdin SQL. The password must never appear in process argv.
 	accountSQL := "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n" +
 		fmt.Sprintf("CREATE USER '%s'@'localhost' IDENTIFIED BY '%s';\n", dbUser, strings.ReplaceAll(dbPassword, "'", "''"))
 	if err := runMySQLInput(cfg.MariaDB.RootPassword, accountSQL, databaseImportClientArgs(cfg.MariaDB.RootUser)...); err != nil {
-		return err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		// The schema is ours. A same-named account may belong to someone else.
+		return errors.Join(err, runMySQL(cfg.MariaDB.RootPassword, "-u", cfg.MariaDB.RootUser, "-e", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName)))
 	}
 
 	if err := runMySQL(cfg.MariaDB.RootPassword, "-u", cfg.MariaDB.RootUser, "-e",
 		fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO '%s'@'localhost'", databaseImportGrantSchema(dbName), dbUser)); err != nil {
-		return err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errors.Join(err, dropMariaDBDatabase(dbName, dbUser, cfg))
 	}
 
-	return runMySQL(cfg.MariaDB.RootPassword, "-u", cfg.MariaDB.RootUser, "-e", "FLUSH PRIVILEGES")
+	return nil
 }
 
 func dropMariaDBDatabase(dbName, dbUser string, cfg *config.Config) error {
@@ -206,7 +220,7 @@ func changeMariaDBPassword(dbUser, newPassword string, cfg *config.Config) error
 	// process result. A started client's failure does not prove ALTER failed:
 	// the server may have committed before its response or client was lost.
 	cmd.Stderr = io.Discard
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("数据库密码客户端未启动: %w", err)
 	}

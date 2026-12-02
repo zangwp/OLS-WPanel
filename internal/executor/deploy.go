@@ -157,19 +157,11 @@ func EnsureLiteSpeedCachePlugin(ctx context.Context, webRoot, systemUser, phpVer
 }
 
 func writeLiteSpeedCacheActivator(webRoot, systemUser string) error {
-	muDir := filepath.Join(webRoot, "wp-content", "mu-plugins")
-	if err := os.MkdirAll(muDir, 0755); err != nil {
-		return fmt.Errorf("创建 WordPress MU 插件目录失败: %w", err)
+	owner, err := ensureManagedMUDirectory(webRoot, systemUser)
+	if err != nil {
+		return err
 	}
-	activator := liteSpeedCacheActivator()
-	activatorPath := filepath.Join(muDir, "ols-wpanel-lscache-activate.php")
-	if err := os.WriteFile(activatorPath, []byte(activator), 0644); err != nil {
-		return fmt.Errorf("写入 LiteSpeed Cache 自动启用器失败: %w", err)
-	}
-	if _, err := executeCommand("chown", "-R", siteOwner(systemUser), muDir); err != nil {
-		return fmt.Errorf("设置 LiteSpeed Cache 自动启用器权限失败: %w", err)
-	}
-	return nil
+	return publishManagedPHP(webRoot, filepath.Join(webRoot, "wp-content", "mu-plugins", "ols-wpanel-lscache-activate.php"), []byte(liteSpeedCacheActivator()), 0644, owner)
 }
 
 func liteSpeedCacheActivator() string {

@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -24,37 +26,6 @@ func TestIsPathWithinRoot(t *testing.T) {
 	}
 	if isPathWithinRoot(root, outside) {
 		t.Fatal("outside path should be rejected")
-	}
-}
-
-func TestChownSitePathRejectsUnsafeInputs(t *testing.T) {
-	root := t.TempDir()
-	inside := filepath.Join(root, "wp-content")
-	outside := t.TempDir()
-	if err := os.MkdirAll(inside, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
-		name       string
-		path       string
-		root       string
-		systemUser string
-	}{
-		{name: "empty path", path: "", root: root, systemUser: "wp_site"},
-		{name: "root path", path: string(filepath.Separator), root: root, systemUser: "wp_site"},
-		{name: "empty allowed root", path: inside, root: "", systemUser: "wp_site"},
-		{name: "unsafe allowed root", path: inside, root: string(filepath.Separator), systemUser: "wp_site"},
-		{name: "outside allowed root", path: outside, root: root, systemUser: "wp_site"},
-		{name: "empty system user", path: inside, root: root, systemUser: ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := ChownSitePath(tt.path, tt.root, tt.systemUser); err == nil {
-				t.Fatal("ChownSitePath error = nil, want rejection")
-			}
-		})
 	}
 }
 
@@ -262,6 +233,84 @@ func TestVerifySiteFileLockModeRejectsUnsupportedSiteAndCriticalSymlink(t *testi
 	}
 	if err := VerifySiteFileLockMode(&models.Website{SiteType: "wordpress", WebRoot: root}, FileLockModeStrict); err == nil {
 		t.Fatal("critical wp-config.php symlink accepted")
+	}
+}
+
+func TestUnlockKeepsWPConfigPrivateWhenFileRepairStops(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux file ownership is required")
+	}
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := user.LookupGroup(account.Username)
+	if err != nil || group.Gid != account.Gid {
+		t.Skip("test user requires a matching primary group")
+	}
+	root := t.TempDir()
+	cfg := filepath.Join(root, "wp-config.php")
+	if err := os.WriteFile(cfg, []byte("<?php\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "z-file")
+	if err := os.WriteFile(entry, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(entry, filepath.Join(root, "z-file-link")); err != nil {
+		t.Fatal(err)
+	}
+	site := &models.Website{WebRoot: root, SystemUser: account.Username}
+	if err := ApplySiteUnlockedPermissions(site); err == nil || !strings.Contains(err.Error(), "hard-linked file") {
+		t.Fatalf("unlock did not stop at the hard-linked file: %v", err)
+	}
+	info, err := os.Stat(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("private configuration mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestFileLockPublishesWPConfigWithoutChangingOpenSnapshot(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux file publication is required")
+	}
+	base := t.TempDir()
+	const original = "<?php\n/* That's all, stop editing! Happy publishing. */\n"
+	if err := os.WriteFile(filepath.Join(base, "wp-config.php"), []byte(original), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(base, "wp-config.php"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openSitePermissionRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	snapshot, err := root.Open("wp-config.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if err := setWPFileModsLock(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(snapshot); err != nil || string(data) != original {
+		t.Fatalf("already-open configuration changed: %v", err)
+	}
+	updated, err := readRootedWPConfig(root)
+	if err != nil || classifyWPFileModsDefinition(string(updated)) != wpFileModsLiteralTrue {
+		t.Fatalf("configuration update not published: %v", err)
+	}
+	info, err := root.Stat("wp-config.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0640 {
+		t.Fatalf("configuration mode = %o, want 0640", info.Mode().Perm())
 	}
 }
 

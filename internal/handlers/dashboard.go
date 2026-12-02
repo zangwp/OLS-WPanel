@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/microcosm-cc/bluemonday"
+	"github.com/zangwp/OLS-WPanel/internal/collector"
 	"github.com/zangwp/OLS-WPanel/internal/config"
 	"github.com/zangwp/OLS-WPanel/internal/database"
 	"github.com/zangwp/OLS-WPanel/internal/i18n"
@@ -63,7 +64,7 @@ func collectCurrentStats() *models.SystemStats {
 	memTotal, memUsed, memPercent := readMemoryStats()
 	swapTotal, swapUsed := readSwapStats()
 	diskTotal, diskUsed := readDiskStats()
-	load1, load5, load15 := readLoadAvg()
+	load1, load5, load15 := collector.ReadLoadAvg()
 	uptime := readUptime()
 
 	stats.CPUPercent = cpu

@@ -183,7 +183,7 @@
                 </div>
                 <div class="flex items-center space-x-3">
                     <button @click="checkUpdate()" :disabled="checking" class="btn-secondary text-xs" x-text="checking ? t('settings.checking') : t('settings.check_updates')"></button>
-                    <button @click="doUpdate()" x-show="hasUpdate" :disabled="updating || confirming" class="btn-primary text-xs" x-text="updating ? t('settings.updating') : t('settings.update_now')"></button>
+                    <button @click="doUpdate()" x-show="hasUpdate && !loginRequired" :disabled="updating || confirming" class="btn-primary text-xs" x-text="updating ? t('settings.updating') : t('settings.update_now')"></button>
                 </div>
                 <div x-show="updating || updateStatus.running || updateStatus.completed || updateStatus.error" class="mt-3 p-3 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
                     <div class="flex items-center justify-between mb-2">
@@ -200,6 +200,7 @@
                     <p x-show="updating && !updateStatus.error && !updateStatus.completed" class="text-xs text-yellow-500 mt-2">{{t .Lang "settings.update_do_not_close"}}</p>
                 </div>
                 <p x-show="updateError" class="text-xs text-red-400 mt-2" x-text="updateError"></p>
+                <a x-show="loginRequired" href="/{{.RandomSuffix}}/login" class="btn-secondary text-xs">{{t .Lang "auth.login"}}</a>
             </div>
 
             <fieldset :disabled="!accountLoaded" class="mt-4 p-3 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
@@ -1007,25 +1008,22 @@ function versionCheck() {
         hasUpdate: false,
         checking: false,
         updating: false,
-        confirming: false, reloadTimer: null,
+        confirming: false, expectedVersion: "", serviceInstance: "", lastServiceStatus: null,
         updateError: "",
         updateStatus: { running: false, completed: false, stage: "idle", message: "", percent: 0, download_percent: 0, downloaded_bytes: 0, total_bytes: 0, has_total: false, error: "" },
         pollTimer: null,
         updateStarting: false,
         pollStartedAt: 0,
         maxPollMs: 12 * 60 * 1000,
-        sectionLoader: null, statusLoading: false, disposed: false,
+        sectionLoader: null, statusRequest: null, loginRequired: false, disposed: false,
         init() {
             this.sectionLoader = watchSettingsSection(this, 'updates', async () => {
                 await this.fetchUpdateStatus();
-                if (this.updateStatus.running && !this.pollTimer) { this.updating = true; this.startStatusPolling(false); }
-                return this.fetchVersion();
+                if (!this.loginRequired && (this.updateStatus.running || this.updateStatus.completed) && !this.pollTimer) { this.updating = true; this.startStatusPolling(false); }
+                if (!this.updating && !this.loginRequired) return this.fetchVersion();
             }, () => cancelSettingsRead(this), 60000);
         },
-        destroy() { this.disposed = true; this.sectionLoader?.destroy(); if (this.pollTimer) clearInterval(this.pollTimer); clearTimeout(this.reloadTimer); },
-        scheduleCheck() {
-            return this.fetchVersion();
-        },
+        destroy() { this.disposed = true; this.sectionLoader?.destroy(); if (this.pollTimer) clearInterval(this.pollTimer); },
         async fetchVersion(fresh = false) {
             try {
                 const r = await settingsRead(this, "/update/check" + (fresh ? '?fresh=1' : ''), 22000);
@@ -1072,51 +1070,92 @@ return false;
             }
             return this.updateStatus.message || t('settings.preparing_update');
         },
-        async fetchUpdateStatus() {
-            if (this.statusLoading || this.disposed) return;
-            this.statusLoading = true;
+        finishPolling(error = "") {
+            if (this.pollTimer) clearInterval(this.pollTimer);
+            this.pollTimer = null;
+            this.updateStarting = false;
+            this.updating = false;
+            this.updateError = error;
+            if (error) this.updateStatus = {...this.updateStatus, running:false, completed:false, error};
+        },
+        fetchUpdateStatus() {
+            if (!this.statusRequest) this.statusRequest = this.readUpdateStatus().finally(() => { this.statusRequest = null; });
+            return this.statusRequest;
+        },
+        async readUpdateStatus() {
+            if (this.disposed || this.loginRequired) return;
+            if (this.updating && this.pollStartedAt && Date.now() - this.pollStartedAt >= this.maxPollMs) {
+                this.finishPolling(t('settings.update_status_timeout'));
+                return;
+            }
             try {
-                const r = await api('/update/status', { silent: true, timeout: 10000 });
-                if (this.disposed) return;
-                if (r.success) {
-                    const nextStatus = Object.assign({}, this.updateStatus, r.data || {});
-                    if (this.updateStarting && !nextStatus.running) {
-                        return;
+                const r = await api('/update/status', {silent:true, timeout:10000, waitForPanelRestart:this.updating});
+                if (this.disposed || !r.success || !r.data) return;
+                const status = r.data;
+                this.lastServiceStatus = status;
+                const newProcess = this.serviceInstance && status.instance && status.instance !== this.serviceInstance;
+                const reachedTarget = this.expectedVersion && status.current_version === this.expectedVersion;
+                if (this.updating && !status.running && status.instance && (newProcess || (reachedTarget && this.currentVersion && this.currentVersion !== this.expectedVersion))) {
+                    this.serviceInstance = status.instance;
+                    if (reachedTarget) {
+                        this.finishPolling();
+                        location.reload();
+                    } else {
+                        this.finishPolling(t('settings.update_version_unconfirmed', {version:status.current_version}));
                     }
-                    if (nextStatus.running) this.updateStarting = false;
-                    this.updateStatus = nextStatus;
-                    if (!this.updateStatus.running && this.pollTimer && (!this.updating || this.updateStatus.completed || this.updateStatus.error)) {
-                        clearInterval(this.pollTimer);
-                        this.pollTimer = null;
-                    }
+                    return;
                 }
+                if (status.instance) this.serviceInstance = status.instance;
+                if (this.updateStarting && !status.running) return;
+                if (status.running || status.completed) {
+                    if (status.target_version) this.expectedVersion = status.target_version;
+                    this.updateStarting = false;
+                }
+                if (this.updating && status.error) {
+                    this.finishPolling(status.error);
+                    return;
+                }
+                if (this.updating && !status.running && !status.error) {
+                    this.updateStatus = {...this.updateStatus, running:true, completed:false, message:status.message || t('settings.update_status_waiting')};
+                    return;
+                }
+                this.updateStatus = status;
             } catch(e) {
-                if (!this.disposed && this.updating) {
-                    this.updateStatus = Object.assign({}, this.updateStatus, {
-                        running: true,
-                        message: t('settings.update_status_waiting'),
-                    });
+                if (this.disposed || !this.updating) return;
+                if (e.status === 401) {
+                    try { await this.checkLoginAfterRestart(); } catch (_) { /* Retry while the listener is restarting. */ }
+                    if (this.loginRequired) return;
                 }
-            } finally { this.statusLoading = false; }
-            if (this.updating && this.pollStartedAt && Date.now() - this.pollStartedAt > this.maxPollMs) {
-                if (this.pollTimer) {
-                    clearInterval(this.pollTimer);
-                    this.pollTimer = null;
-                }
-                this.updateStarting = false;
-                this.updating = false;
-                this.updateStatus = Object.assign({}, this.updateStatus, {
-                    running: false,
-                    error: t('settings.update_status_timeout'),
-                });
+                this.updateStatus = {...this.updateStatus, running:true, completed:false, message:t('settings.update_status_waiting')};
+            }
+        },
+        async checkLoginAfterRestart() {
+            const prefix = document.body.dataset.panelPrefix || '';
+            const response = await fetch(prefix + '/login', {
+                credentials:'same-origin', cache:'no-store', redirect:'error',
+                signal:AbortSignal.timeout(10000)
+            });
+            if (this.disposed || !response.ok || !response.headers.get('content-type')?.includes('text/html')) return;
+            const version = response.headers.get('X-OLS-Panel-Version');
+            await response.body?.cancel();
+            if (this.disposed) return;
+            this.loginRequired = true;
+            const accepted = !!version && version === this.expectedVersion;
+            const message = accepted ? t('settings.update_relogin', {version}) :
+                (version ? t('settings.update_version_unconfirmed', {version}) : t('auth.session_expired'));
+            this.finishPolling(accepted ? '' : message);
+            if (accepted) {
+                this.currentVersion = version;
+                this.hasUpdate = false;
+                this.updateStatus = {stage:'completed',percent:100,running:false,completed:true,message};
             }
         },
         startStatusPolling(expectStart = true) {
             if (this.pollTimer) clearInterval(this.pollTimer);
             this.updateStarting = expectStart;
             this.pollStartedAt = Date.now();
-            this.fetchUpdateStatus();
             this.pollTimer = setInterval(() => this.fetchUpdateStatus(), 1000);
+            this.fetchUpdateStatus();
         },
         async doUpdate() {
             if (this.updating || this.checking || this.confirming || this.disposed) return;
@@ -1128,27 +1167,34 @@ return false;
             this.updating = true;
             this.updateError = "";
             this.updateStatus = { running: true, completed: false, stage: "fetch_release", message: t('settings.preparing_update'), percent: 5, download_percent: 0, downloaded_bytes: 0, total_bytes: 0, has_total: false, error: "" };
+            this.lastServiceStatus = null;
+            this.expectedVersion = this.latestVersion;
             this.startStatusPolling();
             try {
-                const r = await api("/update/do", { method: "POST" });
+                const r = await api("/update/do", { method: "POST", silent:true, waitForPanelRestart:true });
                 if (this.disposed) return;
+                if (r.data?.target_version) this.expectedVersion = r.data.target_version;
                 this.updateStarting = false;
-                await this.fetchUpdateStatus();
-                showToast(r.data?.message || t('settings.update_started'), "success");
-                this.updateError = t('settings.update_completed_refresh');
-                this.reloadTimer = setTimeout(() => { if (!this.disposed) location.reload(); }, 3000);
-            } catch(e) {
-                if (this.disposed) return;
-                this.updateStarting = false;
-                await this.fetchUpdateStatus();
-                this.updateError = e.message;
-                if (this.updateStatus.running || this.updateStatus.completed) {
-                    showToast(e.message, "error");
-                    return;
+                if (this.updating) {
+                    showToast(r.data?.message || t('settings.update_started'), "success");
+                    await this.fetchUpdateStatus();
                 }
-                this.updateStatus = Object.assign({}, this.updateStatus, { running: false, error: this.updateStatus.error || e.message });
+            } catch(e) {
+                if (this.disposed || !this.updating) return;
+                this.updateStarting = false;
+                const earlierRead = this.statusRequest;
+                if (e.status === 409) this.lastServiceStatus = null;
+                await this.fetchUpdateStatus();
+                if (e.status === 409 && earlierRead && !this.lastServiceStatus?.running && !this.loginRequired) {
+                    // The in-flight response may have sampled idle before the other tab started.
+                    this.lastServiceStatus = null;
+                    await this.fetchUpdateStatus();
+                }
+                if (e.status === 409 && !this.lastServiceStatus) return;
+                const rejected = e.status !== 401 && (e.applicationRejected || (e.status >= 400 && e.status < 500));
+                if (this.loginRequired || !this.updating) return;
+                if (rejected && !this.lastServiceStatus?.running && !this.lastServiceStatus?.completed) this.finishPolling(e.message);
                 showToast(e.message, "error");
-                this.updating = false;
             }
         }
     }
@@ -1165,8 +1211,15 @@ function dbBackup() {
         restoreStatusError: '', restorePolling: false, restoreConfirming: false,
         async init() {
             this.sectionLoader = watchSettingsSection(this, 'backups', () => this.fetchBackups(), () => cancelSettingsRead(this));
-            const restoreID = localStorage.getItem('olsWPanelDBRestoreID') || localStorage.getItem('yubWPanelDBRestoreID');
-            if (restoreID) await this.waitForRestore(restoreID);
+            await this.resumeRestore();
+        },
+        trackedRestore() {
+            return localStorage.getItem('olsWPanelDBRestoreID') || localStorage.getItem('yubWPanelDBRestoreID');
+        },
+        clearTrackedRestore(tracking) {
+            for (const key of ['olsWPanelDBRestoreID', 'yubWPanelDBRestoreID']) {
+                if (localStorage.getItem(key) === tracking) localStorage.removeItem(key);
+            }
         },
         destroy() { this.disposed = true; this.sectionLoader?.destroy(); },
         async fetchBackups() {
@@ -1193,53 +1246,72 @@ function dbBackup() {
             window.open(prefix + '/api/settings/db-backup/' + encodeURIComponent(filename) + '/download');
         },
         async doRestore(filename) {
-            if (this.restoring || this.backingUp || this.restoreConfirming) return;
+            if (this.disposed || this.restoring || this.backingUp || this.restoreConfirming) return;
+            if (this.trackedRestore()) return this.resumeRestore();
             this.restoreConfirming = true;
             let confirmed;
             try { confirmed = await confirmModal(t('settings.confirm_restore_db_backup')); }
             finally { this.restoreConfirming = false; }
-            if (!confirmed) return;
+            if (!confirmed || this.disposed || this.restoring || this.backingUp) return;
+            if (this.trackedRestore()) return this.resumeRestore();
+            const random = crypto.getRandomValues(new Uint8Array(16));
+            const requestID = Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('');
+            const tracking = 'request:' + requestID;
+            localStorage.setItem('olsWPanelDBRestoreID', tracking);
             this.restoring = true;
             try {
-                const r = await api('/settings/db-backup/restore', { method: 'POST', body: { filename } });
-                showToast(r.data?.message || t('settings.restoring'), 'success');
-                localStorage.setItem('olsWPanelDBRestoreID', r.data.restore_id);
-                localStorage.removeItem('yubWPanelDBRestoreID');
-                await this.waitForRestore(r.data.restore_id);
+                const r = await api('/settings/db-backup/restore', { method: 'POST', body: { filename, request_id: requestID }, silent: true });
+                if (!this.disposed && r.data?.restore_id) showToast(r.data.message || t('settings.restoring'), 'success');
             } catch(e) {
-                this.restoring = false;
-                showToast(e.message, 'error');
+                if (e.applicationRejected && e.status >= 400 && e.status < 500 && e.status !== 409) {
+                    this.clearTrackedRestore(tracking);
+                    this.restoring = false;
+                    if (!this.disposed) showToast(e.message, 'error');
+                    return;
+                }
             }
+            await this.waitForRestore(tracking);
         },
-        async waitForRestore(restoreID) {
+        async waitForRestore(tracking) {
             if (this.restorePolling || this.disposed) return;
+            const requestID = tracking.startsWith('request:') ? tracking.slice('request:'.length) : '';
             this.restoring = true;
             this.restorePolling = true;
             this.restoreStatusError = '';
             try {
-            for (let i = 0; i < 90; i++) {
-                if (this.disposed) return;
-                try {
-                    const r = await api('/settings/db-backup/restore-status', { silent: true, timeout: 10000 });
+                let unmatched = 0;
+                for (let i = 0; i < 90 && !this.disposed; i++) {
+                    let status;
+                    try {
+                        const r = await api('/settings/db-backup/restore-status', { silent: true, timeout: 10000, cache: 'no-store' });
+                        status = r.data;
+                    } catch(e) {}
                     if (this.disposed) return;
-                    const status = r.data || {};
-                    if (status.id === restoreID && status.status !== 'running' && status.status !== 'idle') {
-                        localStorage.removeItem('olsWPanelDBRestoreID');
-                        localStorage.removeItem('yubWPanelDBRestoreID');
+                    const terminal = ['success', 'failed', 'rolled_back'].includes(status?.status);
+                    const matches = requestID ? status?.request_id === requestID : status?.id === tracking;
+                    if (terminal && matches) {
+                        this.clearTrackedRestore(tracking);
                         this.restoring = false;
                         showToast(status.message || t('settings.restoring'), status.status === 'success' ? 'success' : 'error');
                         setTimeout(() => location.reload(), 1500);
                         return;
                     }
-                } catch(e) {}
-                await new Promise(resolve => setTimeout(resolve, 2000));
-            }
-            this.restoreStatusError = t('settings.panel_db_restore_status_unknown');
+                    // An ambiguous POST may still be reaching the server on the first read.
+                    unmatched = terminal || status?.status === 'idle' ? unmatched + 1 : 0;
+                    if (unmatched >= (requestID ? 2 : 1)) {
+                        this.clearTrackedRestore(tracking);
+                        this.restoring = false;
+                        showToast(t('settings.panel_db_restore_result_unavailable'), 'error');
+                        return;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                }
+                if (!this.disposed) this.restoreStatusError = t('settings.panel_db_restore_status_unknown');
             } finally { this.restorePolling = false; }
         },
         resumeRestore() {
-            const restoreID = localStorage.getItem('olsWPanelDBRestoreID') || localStorage.getItem('yubWPanelDBRestoreID');
-            if (restoreID) return this.waitForRestore(restoreID);
+            const tracking = this.trackedRestore();
+            if (tracking) return this.waitForRestore(tracking);
         },
         async doDelete(filename) {
             if (!await confirmModal(t('settings.confirm_delete_backup'))) return;
@@ -1393,9 +1465,6 @@ function systemUpdate() {
             }, () => cancelSettingsRead(this), 60000);
         },
         destroy() { this.disposed = true; this.sectionLoader?.destroy(); clearTimeout(this.pollTimer); clearTimeout(this.successTimer); },
-        scheduleCheck() {
-            return this.check();
-        },
         async check(fresh = false) {
             if (this.checking) return false;
             this.checking = true;

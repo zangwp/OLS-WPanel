@@ -17,6 +17,68 @@ import (
 	"github.com/zangwp/OLS-WPanel/internal/database"
 )
 
+func TestWatchdogRestoresPinnedSnapshotAfterPartialMigration(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{}
+	cfg.SQLite.Path = filepath.Join(root, "panel.db")
+	if err := database.Open(cfg.SQLite.Path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.GetDB().Exec(`CREATE TABLE schema_version(version TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO schema_version(version) VALUES('1.1.0');
+CREATE TABLE admin_users(id INTEGER); CREATE TABLE websites(id INTEGER); CREATE TABLE security_settings(id INTEGER);
+INSERT INTO websites(id) VALUES (17);`); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := filepath.Join(root, "backups", "panel-db")
+	backup, err := database.BackupDatabase(ordinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, digest, err := pinPanelUpdateDBSnapshot(root, backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.GetDB().Exec(`ALTER TABLE websites ADD COLUMN migration_pending INTEGER; UPDATE websites SET id = 20;`); err != nil {
+		t.Fatal(err)
+	}
+	plan := rollbackPlan{BackupDB: pinned, BackupDBSHA256: digest}
+	ops := panelRollbackOps{
+		stopAndWait:   func(time.Duration) error { return nil },
+		prepare:       func() (rollbackPlan, error) { return plan, verifyPanelUpdateDBSnapshot(root, plan) },
+		restoreDB:     restoreDBFile,
+		restoreBinary: func(string) error { return nil },
+		start:         func() error { return database.Open(cfg.SQLite.Path) },
+		waitVersion:   func(string, string, time.Duration) error { return nil },
+	}
+	if stage, err := executePanelRollback(cfg, ops); err != nil {
+		t.Fatalf("rollback at %s: %v", stage, err)
+	}
+	var id int
+	if err := database.GetDB().QueryRow("SELECT id FROM websites").Scan(&id); err != nil || id != 17 {
+		t.Fatalf("pre-update data was not restored: id=%d err=%v", id, err)
+	}
+	var columns int
+	query := `SELECT COUNT(*) FROM pragma_table_info('websites') WHERE name = 'migration_pending'`
+	if err := database.GetDB().QueryRow(query).Scan(&columns); err != nil || columns != 0 {
+		t.Fatalf("partial migration survived the rollback: columns=%d err=%v", columns, err)
+	}
+	if err := os.WriteFile(pinned, []byte("changed after snapshot creation"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPanelUpdateDBSnapshot(root, plan); err == nil {
+		t.Fatal("snapshot whose digest changed was accepted")
+	}
+	removePanelUpdateDBSnapshot(root, pinned)
+	if _, err := os.Stat(filepath.Dir(pinned)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("finished snapshot directory was not removed: %v", err)
+	}
+}
+
 func TestHealthCheckVersionRequiresRunningTargetVersion(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -671,13 +733,13 @@ func TestReplacePanelFileAtomicallyReportsCommittedRenameWhenDirectorySyncFails(
 	}
 }
 
-func TestWriteRollbackPlanFileAtomicallyReplacesProtectedTarget(t *testing.T) {
+func TestWriteRollbackPlanFileAtomicallyPersistsRollbackIntent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "update_rollback.json")
 	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	plan := rollbackPlan{CurrentVersion: "v1.2.3", TargetVersion: "v1.2.4"}
+	plan := rollbackPlan{CurrentVersion: "v1.2.3", TargetVersion: "v1.2.4", RollbackStarted: true}
 	if err := writeRollbackPlanFile(path, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -685,7 +747,7 @@ func TestWriteRollbackPlanFileAtomicallyReplacesProtectedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if written.PlanPath != path || written.CurrentVersion != plan.CurrentVersion || written.TargetVersion != plan.TargetVersion {
+	if written.PlanPath != path || written.CurrentVersion != plan.CurrentVersion || written.TargetVersion != plan.TargetVersion || !written.RollbackStarted {
 		t.Fatalf("rollback plan=%+v", written)
 	}
 	info, err := os.Lstat(path)
@@ -695,6 +757,28 @@ func TestWriteRollbackPlanFileAtomicallyReplacesProtectedTarget(t *testing.T) {
 	temps, err := filepath.Glob(filepath.Join(dir, ".update-rollback.tmp-*"))
 	if err != nil || len(temps) != 0 {
 		t.Fatalf("rollback plan temporary files=%v err=%v", temps, err)
+	}
+}
+
+func TestSystemdInactiveEvidenceRequiresInactiveStateAndNoProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name, properties string
+		inactive         bool
+	}{
+		{name: "not found", properties: "LoadState=not-found\nActiveState=inactive\n", inactive: true},
+		{name: "stopped", properties: "MainPID=0\nLoadState=loaded\nActiveState=inactive\n", inactive: true},
+		{name: "failed", properties: "MainPID=0\nActiveState=failed\n", inactive: true},
+		{name: "starting", properties: "MainPID=0\nActiveState=activating\n"},
+		{name: "deactivation pending", properties: "MainPID=0\nActiveState=deactivating\n"},
+		{name: "pid present", properties: "MainPID=17\nActiveState=inactive\n"},
+		{name: "partial status", properties: "LoadState=loaded\nActiveState=inactive\n"},
+		{name: "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := systemdUnitPropertiesInactive(tc.properties); got != tc.inactive {
+				t.Fatalf("inactive=%v, want %v", got, tc.inactive)
+			}
+		})
 	}
 }
 
@@ -775,11 +859,11 @@ func TestExecutePanelRollbackStopsBeforeDatabaseAndBinaryMutation(t *testing.T) 
 			calls = append(calls, "stop")
 			return nil
 		},
-		prepare: func() (rollbackPlan, bool, error) {
+		prepare: func() (rollbackPlan, error) {
 			calls = append(calls, "prepare")
 			return rollbackPlan{
 				BackupDB: "backup.db", BackupBinary: "backup-bin", HealthURL: "health", CurrentVersion: "v1.2.3",
-			}, true, nil
+			}, nil
 		},
 		restoreDB: func(*config.Config, string) error {
 			calls = append(calls, "database")
@@ -816,9 +900,9 @@ func TestExecutePanelRollbackStopFailureDoesNotMutateAndRetainsPlan(t *testing.T
 	mutated := false
 	ops := panelRollbackOps{
 		stopAndWait: func(time.Duration) error { return errors.New("cannot stop") },
-		prepare: func() (rollbackPlan, bool, error) {
+		prepare: func() (rollbackPlan, error) {
 			mutated = true
-			return rollbackPlan{}, true, nil
+			return rollbackPlan{}, nil
 		},
 		restoreDB: func(*config.Config, string) error {
 			mutated = true
@@ -867,11 +951,11 @@ func TestExecutePanelRollbackFailureRestopsAndDoesNotContinue(t *testing.T) {
 			}
 			ops := panelRollbackOps{
 				stopAndWait: func(time.Duration) error { return call("stop") },
-				prepare: func() (rollbackPlan, bool, error) {
+				prepare: func() (rollbackPlan, error) {
 					if err := call("prepare"); err != nil {
-						return rollbackPlan{}, false, err
+						return rollbackPlan{}, err
 					}
-					return rollbackPlan{}, true, nil
+					return rollbackPlan{BackupDB: "backup.db"}, nil
 				},
 				restoreDB:     func(*config.Config, string) error { return call("database") },
 				restoreBinary: func(string) error { return call("binary") },

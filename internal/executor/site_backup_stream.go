@@ -56,7 +56,7 @@ func createSiteBackupFileArchive(ctx context.Context, webRoot, path string) (ret
 	args = append(args, siteBackupArtifactExcludes()...)
 	args = append(args, "-C", filepath.Dir(webRoot), filepath.Base(webRoot))
 	cmd := exec.CommandContext(ctx, "tar", args...)
-	configureBackupCommandCancellation(cmd)
+	configureProcessGroupCancellation(cmd)
 	cmd.Stdout = &siteBackupDiskWriter{ctx: ctx, file: file, free: availableFileRestoreBytes}
 	cmd.Stderr = io.Discard
 	if err = cmd.Run(); err != nil {
