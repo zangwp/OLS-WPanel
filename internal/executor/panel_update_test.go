@@ -653,7 +653,8 @@ func TestAutoUpdateReleaseAndSignatureClocks(t *testing.T) {
 	openTestDB(t)
 	preservePanelUpdateStatus(t)
 	cfg := &config.Config{}
-	cfg.Panel.DataDir = t.TempDir()
+	cfg.Panel.DataDir = privateSecurityTestDirectory(t)
+	cfg.SQLite.Path = filepath.Join(cfg.Panel.DataDir, "panel.db")
 	setSecuritySetting("panel_auto_update_enabled", "true")
 	setSecuritySetting("panel_auto_update_window", "00:00-23:59")
 	setSecuritySetting("panel_auto_update_signature_timeout_minutes", "5")
@@ -667,12 +668,12 @@ func TestAutoUpdateReleaseAndSignatureClocks(t *testing.T) {
 		}
 		tag, assets := "v2.2.10", "[]"
 		switch requests.Add(1) {
-		case 5:
+		case 5, 6:
 			// Stop this fixture at asset resolution, before any download.
 			assets = fmt.Sprintf(`[{"name":"ols-wpanel-linux-%s.sha256.sig","browser_download_url":"https://fixture.invalid/sig"}]`, runtime.GOARCH)
-		case 6:
-			tag = "v2.3.0"
 		case 7:
+			tag = "v2.3.0"
+		case 8:
 			tag = "v2.2.11"
 		}
 		fmt.Fprintf(w, `{"tag_name":%q,"assets":%s}`, tag, assets)
@@ -699,19 +700,33 @@ func TestAutoUpdateReleaseAndSignatureClocks(t *testing.T) {
 	if !next.TargetFirstSeenAt.Equal(seen) || start.LastSignatureWaitAt.IsZero() || !next.LastSignatureWaitAt.Equal(start.LastSignatureWaitAt) {
 		t.Fatal("signature polling reset the release or signature clock")
 	}
-	setSecuritySetting("panel_auto_update_signature_wait_at", time.Now().Add(-10*time.Minute).Format(time.RFC3339))
+	setSecuritySetting("panel_auto_update_signature_wait_at", time.Now().Add(-start.SignatureTimeout).Format(time.RFC3339))
 	tick(4, "waiting_signature", "failed", "v2.2.10")
-	// Once a late signature arrives and cooldown expires, the executor must
-	// consume this response, even when the next latest lookup would be v2.3.0.
+	tick(4, "waiting_signature", "failed", "v2.2.10") // still in cooldown
+	// A late signature allows another attempt. An unresolved maintenance marker
+	// must report its own failure, even when the previous attempt timed out.
 	yesterday := time.Now().Add(-25 * time.Hour).Format(time.RFC3339)
 	setSecuritySetting("panel_auto_update_last_attempt_at", yesterday)
 	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
-	tick(5, "resolve_assets", "failed", "v2.2.10")
+	marker := cfg.SQLite.Path + ".install-repair.pending"
+	writeTestFile(t, marker, "interrupted repair")
+	tick(5, "preflight", "failed", "v2.2.10")
+	if got := readSecuritySetting("panel_auto_update_last_error"); !strings.Contains(got, "安装修复") {
+		t.Fatalf("wrong failure reason after late signature: %s", got)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	// At the next eligible check the executor uses this exact release, even
+	// when the next latest lookup would return a different version.
 	setSecuritySetting("panel_auto_update_last_attempt_at", yesterday)
 	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
-	tick(6, "version_policy", "skipped", "v2.3.0")
+	tick(6, "resolve_assets", "failed", "v2.2.10")
+	setSecuritySetting("panel_auto_update_last_attempt_at", yesterday)
 	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
-	changed := tick(7, "waiting_release_delay", "waiting", "v2.2.11")
+	tick(7, "version_policy", "skipped", "v2.3.0")
+	setSecuritySetting("panel_auto_update_last_check_at", yesterday)
+	changed := tick(8, "waiting_release_delay", "waiting", "v2.2.11")
 	if !changed.TargetFirstSeenAt.After(seen) {
 		t.Fatal("a new eligible release inherited the previous release's age")
 	}

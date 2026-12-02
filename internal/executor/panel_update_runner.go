@@ -152,7 +152,16 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		// lock immediately before backing up and replacing the installation.
 		releaseDB, err := lockPanelUpdateDatabase(opts, syscall.LOCK_SH)
 		if err != nil {
-			return nil, err
+			if IsPanelUpdateBusy(err) {
+				return nil, err
+			}
+			target := opts.ExpectedVersion
+			if opts.approvedRelease != nil {
+				target = opts.approvedRelease.TagName
+			}
+			resetPanelUpdateStatus()
+			setPanelUpdateStep("preflight", "正在检查维护状态...", 0)
+			return nil, panelUpdateFail(opts.Trigger, target, "preflight", err.Error())
 		}
 		releaseDB()
 	}
