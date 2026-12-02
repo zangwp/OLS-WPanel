@@ -780,7 +780,7 @@ jobs:
               '改进面板升级、回滚和数据库恢复，保护 OpenLiteSpeed 上传缓冲目录，并完善 WordPress 文件写入与 TLS 证书校验。从 v2.2.8 升级前请保留一份面板数据库备份，再运行 `o update`。' \
               "$release_notes")
           fi
-          if [[ "$RELEASE_TAG" == 'v2.2.11' ]]; then
+          if [[ "$RELEASE_TAG" == 'v2.2.12' ]]; then
             release_notes=$(printf '%s\n\n%s\n\n%s' \
               'Improves backup and recovery reliability, protects saved credentials, and clarifies maintenance, update and firewall status. The panel also improves mobile controls and keyboard navigation. Keep a panel database backup before updating.' \
               '改进备份与恢复的可靠性，保护已保存的凭据，并明确显示网站维护、系统更新与防火墙状态。面板同时优化手机端操作和键盘导航。升级前请保留一份面板数据库备份。' \

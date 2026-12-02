@@ -703,7 +703,13 @@ func TestWebsiteListShowsStatusTaskMessage(t *testing.T) {
 	if !bytes.Contains(websites, []byte(`showToast(resp.data?.message || t('common.operation_success'), 'success')`)) {
 		t.Fatal("website status action does not display the task result message")
 	}
-	if !bytes.Contains(websites, []byte(`if (status === 'deleting') return t('website.status_deleting')`)) {
+	statusScript, err := os.ReadFile("../../web/templates/website_navigation.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(websites, []byte(`{{template "website_registry_script" .}}`)) ||
+		!bytes.Contains(websites, []byte(`x-text="t(websiteStatus(site.status).key)"`)) ||
+		!bytes.Contains(statusScript, []byte(`case 'deleting': return { key: 'website.status_deleting'`)) {
 		t.Fatal("website list does not display the persisted deleting state")
 	}
 }

@@ -24,6 +24,8 @@ import (
 var panelVersion string
 
 var i18nKeys = []string{
+	"settings.system_update_check_failed",
+	"software.refresh_overview",
 	"common.unknown",
 	"dashboard.hours_24",
 	"dashboard.days_7",

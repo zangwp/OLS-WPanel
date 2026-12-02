@@ -348,8 +348,8 @@ function dashboardTime(value, style = 'time') {
                 });
                 hasMetrics = labels.length > 0;
                 showMetricSamples(series);
-                const rangeKey = { '24h': 'hours_24', '7d': 'days_7', '15d': 'days_15' }[metricsRange];
-                metricStatus('metricsRangeStatus', hasMetrics ? t('dashboard.history_showing_range', { range: t('dashboard.' + rangeKey) }) : '');
+                const rangeLabels = { '24h': t('dashboard.hours_24'), '7d': t('dashboard.days_7'), '15d': t('dashboard.days_15') };
+                metricStatus('metricsRangeStatus', hasMetrics ? t('dashboard.history_showing_range', { range: rangeLabels[metricsRange] }) : '');
                 metricStatus('metricsSummary', resp.data.reduced ? t('dashboard.chart_reduced_note', {
                     samples: resp.data.sample_count, shown: resp.data.displayed_points,
                     minutes: Math.ceil(resp.data.bucket_seconds / 60),
