@@ -3,6 +3,15 @@
 Repository maintenance changes are recorded in Git. Documentation, comments and
 repository metadata updates do not require a new application version.
 
+## v2.2.10 — 2026-12-02
+
+- Preserve the site and panel backups needed for retry and recovery. Serialize maintenance and restore operations, clean up interrupted SQLite snapshots and unused generated maintenance pages, and report the original preflight failure when an update stops before installation.
+- Protect saved alert and AI credentials, keep notification secrets out of errors, and validate the connection address for WordPress update downloads. Improve account reset and two-factor verification error handling.
+- Use the same validated file handle throughout backup downloads and SQL restores, including when backups rotate. Keep file listings and searches consistent when directories are renamed.
+- Clarify website maintenance, update scope, save failures, and stale firewall status. Improve mobile website and file controls, keyboard focus, SSL preflight, WordPress login choices, and dashboard trend labels.
+
+Upgrade notes: keep a recent panel database backup, then update the panel and reload the browser. The verified installation guide includes a version-specific command for installations that use the stable short URL.
+
 ## v2.2.9 — 2026-12-02
 
 - Use the configured SQLite database during installer repair and preserve its journal files and companion keys during recovery. Keep panel and background writes gated until upgrade or restore verification completes.
