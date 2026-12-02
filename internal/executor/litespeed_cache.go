@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,7 +26,10 @@ import (
 const pluginDirName = "ols-wpanel-optimizer"
 
 var setCompanionPluginPermissions = InstallPluginPermissions
-var regenerateSiteOLSForCache = RegenerateSiteOLSConfig
+var regenerateSiteOLSForCache = func(id int) error {
+	_, err := regenerateLockedSiteOLSConfig(id)
+	return err
+}
 
 var errCompanionRemovedBeforePublish = errors.New("installed companion was removed before publish")
 
@@ -484,11 +488,17 @@ func NewAPIKey() string {
 }
 
 func UpdateSiteLiteSpeedCache(siteID, enabled, ttl int) error {
+	release := lockSiteVHostWrite(siteID)
+	defer release()
 	db := database.GetDB()
 	var oldEnabled, oldTTL int
 	var siteType string
-	if err := db.QueryRow(`SELECT litespeed_cache_enabled, litespeed_cache_ttl, site_type FROM websites WHERE id=?`, siteID).Scan(&oldEnabled, &oldTTL, &siteType); err != nil {
+	var status models.WebsiteStatus
+	if err := db.QueryRow(`SELECT litespeed_cache_enabled, litespeed_cache_ttl, site_type, status FROM websites WHERE id=?`, siteID).Scan(&oldEnabled, &oldTTL, &siteType, &status); err != nil {
 		return fmt.Errorf("读取原缓存设置失败: %w", err)
+	}
+	if status == models.StatusBackupMaintenance || status == models.StatusDeleting {
+		return errors.New("网站正在维护或删除，请稍后调整缓存设置")
 	}
 	if siteType == "wordpress" {
 		// Legacy clients may still send the old server-cache switch. WordPress
@@ -524,14 +534,22 @@ func publishSiteOLSWithCacheRollback(siteID, oldEnabled, oldTTL int) error {
 }
 
 func PublishSiteOLSWithCacheRollback(siteID, oldEnabled, oldTTL int) error {
+	release := lockSiteVHostWrite(siteID)
+	defer release()
 	return publishSiteOLSWithCacheRollback(siteID, oldEnabled, oldTTL)
 }
 
 func ClearSiteCache(siteID int) error {
+	release := lockSiteVHostWrite(siteID)
+	defer release()
 	db := database.GetDB()
 	var oldKey, webRoot string
-	if err := db.QueryRow(`SELECT litespeed_cache_key,web_root FROM websites WHERE id=?`, siteID).Scan(&oldKey, &webRoot); err != nil {
+	var status models.WebsiteStatus
+	if err := db.QueryRow(`SELECT litespeed_cache_key,web_root,status FROM websites WHERE id=?`, siteID).Scan(&oldKey, &webRoot, &status); err != nil {
 		return fmt.Errorf("读取缓存标识失败: %w", err)
+	}
+	if status == models.StatusBackupMaintenance || status == models.StatusDeleting {
+		return errors.New("网站正在维护或删除，请稍后清除缓存")
 	}
 	key := NewCacheKey()
 	if _, err := db.Exec("UPDATE websites SET litespeed_cache_key = ? WHERE id = ?", key, siteID); err != nil {
@@ -650,18 +668,32 @@ func deleteRedisKeysByPrefix(prefix string) error {
 }
 
 func RegenerateSiteOLSConfig(siteID int) error {
+	_, err := regenerateCurrentSiteOLSConfig(siteID)
+	return err
+}
+
+func regenerateCurrentSiteOLSConfig(siteID int) (models.WebsiteStatus, error) {
 	releaseWriter := lockSiteVHostWrite(siteID)
 	defer releaseWriter()
-	db := database.GetDB()
-	site, err := database.WebsiteByID(context.Background(), db, siteID)
+	return regenerateLockedSiteOLSConfig(siteID)
+}
+
+func regenerateLockedSiteOLSConfig(siteID int) (models.WebsiteStatus, error) {
+	site, err := database.WebsiteByID(context.Background(), database.GetDB(), siteID)
 	if err != nil {
-		return fmt.Errorf("查询站点失败(site %d): %w", siteID, err)
+		return "", fmt.Errorf("查询站点失败(site %d): %w", siteID, err)
 	}
+	return site.Status, publishCurrentSiteOLSConfig(site)
+}
+
+func publishCurrentSiteOLSConfig(site *models.Website) error {
+	siteID := site.ID
+	db := database.GetDB()
 	if site.Domain == "" {
 		return fmt.Errorf("站点域名为空(site %d)", siteID)
 	}
-	// Backup maintenance owns the static 503 configuration until recovery.
-	if site.Status == models.StatusBackupMaintenance {
+	// Keep the backup-owned 503 and any files already removed by deletion intact.
+	if site.Status == models.StatusBackupMaintenance || site.Status == models.StatusDeleting {
 		return nil
 	}
 	if err := loadVHostSettings(site); err != nil {
@@ -736,24 +768,20 @@ func RegenerateSiteOLSConfig(siteID int) error {
 // RegenerateAllSitesOLSConfigs rebuilds every site's OpenLiteSpeed virtual host config.
 func RegenerateAllSitesOLSConfigs() error {
 	db := database.GetDB()
-	rows, err := db.Query("SELECT id, status FROM websites")
+	rows, err := db.Query("SELECT id FROM websites")
 	if err != nil {
 		log.Printf("[OpenLiteSpeed重建] 查询网站列表失败: %v", err)
 		return err
 	}
 	// Release the listing connection before waiting for a writer on any site.
-	type siteEntry struct {
-		id     int
-		status string
-	}
-	var sites []siteEntry
+	var sites []int
 	for rows.Next() {
-		var entry siteEntry
-		if err := rows.Scan(&entry.id, &entry.status); err != nil {
+		var id int
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return err
 		}
-		sites = append(sites, entry)
+		sites = append(sites, id)
 	}
 	if err := rows.Close(); err != nil {
 		return err
@@ -764,16 +792,20 @@ func RegenerateAllSitesOLSConfigs() error {
 	var failures []string
 	regenerated := 0
 	sawBackupMaintenance, hasLiveReload := false, false
-	for _, site := range sites {
-		if err := RegenerateSiteOLSConfig(site.id); err != nil {
-			log.Printf("[OpenLiteSpeed重建] 站点 %d 更新失败: %v", site.id, err)
+	for _, id := range sites {
+		status, err := regenerateCurrentSiteOLSConfig(id)
+		if errors.Is(err, sql.ErrNoRows) && status == "" {
+			continue // The site was removed after the listing.
+		}
+		if err != nil {
+			log.Printf("[OpenLiteSpeed重建] 站点 %d 更新失败: %v", id, err)
 			failures = append(failures, err.Error())
 			continue
 		}
 		regenerated++
-		if site.status == string(models.StatusBackupMaintenance) {
+		if status == models.StatusBackupMaintenance {
 			sawBackupMaintenance = true
-		} else if site.status != string(models.StatusPaused) && site.status != string(models.StatusMigrated) {
+		} else if status != models.StatusPaused && status != models.StatusMigrated && status != models.StatusDeleting {
 			hasLiveReload = true
 		}
 	}

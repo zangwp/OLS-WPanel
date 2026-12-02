@@ -1432,6 +1432,10 @@ if directory.exists():
             sys.exit("repair: invalid database restore status file")
         with status_path.open() as stream:
             status = json.load(stream)
+        if (not isinstance(status, dict) or not isinstance(status.get("id"), str) or
+                not re.fullmatch(r"[0-9]+", status["id"]) or
+                status.get("status") not in ("running", "success", "rolled_back", "failed")):
+            sys.exit("repair: invalid database restore status")
         if status.get("status") == "running" or status.get("requires_recovery"):
             sys.exit("repair: database restore awaiting recovery")
 ' <<< "$repair_check"

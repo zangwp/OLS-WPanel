@@ -11,7 +11,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -727,9 +729,29 @@ func TestManualPanelUpdateRequiresConfirmedRelease(t *testing.T) {
 	openTestDB(t)
 	preservePanelUpdateStatus(t)
 	cfg := &config.Config{}
-	cfg.Panel.DataDir = t.TempDir()
+	cfg.Panel.DataDir = privateSecurityTestDirectory(t)
+	cfg.SQLite.Path = filepath.Join(cfg.Panel.DataDir, "panel.db")
+	// A previous successful restore leaves its terminal status but no plan.
+	if err := writePanelDBRestoreJSON(PanelDBRestoreStatusPath(cfg), PanelDBRestoreStatus{ID: "12001", Status: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	opts := PanelUpdateOptions{Trigger: "manual", ExpectedVersion: "v2.2.10", CurrentVersion: "v2.2.9", Config: cfg}
 	var count atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Enter the same exclusive section used immediately before installation.
+		// This would self-deadlock if the updater still held its precheck lock.
+		release, err := lockPanelUpdateDatabase(opts, syscall.LOCK_EX)
+		if err != nil {
+			t.Errorf("could not acquire install-stage lock after precheck: %v", err)
+		} else {
+			if other, err := lockPanelDatabase(cfg, syscall.LOCK_EX); !errors.Is(err, errPanelDatabaseBusy) {
+				if other != nil {
+					other()
+				}
+				t.Errorf("installer not excluded during final lock: %v", err)
+			}
+			release()
+		}
 		if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
 			t.Errorf("unexpected download: %v", r.URL)
 		}
@@ -743,7 +765,7 @@ func TestManualPanelUpdateRequiresConfirmedRelease(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	opts := PanelUpdateOptions{Trigger: "manual", ExpectedVersion: "v2.2.10", CurrentVersion: "v2.2.9", Proxy: server.URL, Config: cfg}
+	opts.Proxy = server.URL
 	for range 2 {
 		if _, err := ExecutePanelUpdate(opts); !errors.Is(err, ErrPanelUpdateTargetChanged) {
 			t.Fatalf("a changed or removed tag was accepted: %v", err)
@@ -751,6 +773,41 @@ func TestManualPanelUpdateRequiresConfirmedRelease(t *testing.T) {
 	}
 	if _, err := ExecutePanelUpdate(opts); err == nil || !strings.Contains(err.Error(), "二进制文件") {
 		t.Fatalf("matching release did not reach asset resolution: %v", err)
+	}
+}
+
+func TestPanelUpdateDistinguishesLiveRepairFromAbandonedMarkers(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the panel updater runs on Linux")
+	}
+	cfg := &config.Config{}
+	cfg.Panel.DataDir = privateSecurityTestDirectory(t)
+	cfg.SQLite.Path = filepath.Join(cfg.Panel.DataDir, "panel.db")
+	opts := PanelUpdateOptions{Config: cfg, ExpectedVersion: "v2.2.10", UseWatchdog: true}
+	installer, err := lockPanelDatabase(cfg, syscall.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, busy := ExecutePanelUpdate(opts)
+	_, lateBusy := lockPanelUpdateDatabase(opts, syscall.LOCK_EX)
+	installer()
+	if !IsPanelUpdateBusy(busy) || !IsPanelUpdateBusy(lateBusy) {
+		t.Fatalf("active installer did not produce a retryable conflict: precheck %v install %v", busy, lateBusy)
+	}
+	for _, path := range []string{cfg.SQLite.Path + ".install-repair.pending", rollbackPlanPath(cfg), filepath.Join(cfg.Panel.DataDir, "panel-db-restore-12001.json")} {
+		writeTestFile(t, path, "orphaned plan")
+		if _, err := ExecutePanelUpdate(opts); err == nil || IsPanelUpdateBusy(err) {
+			t.Fatalf("%s incorrectly treated as retryable contention: %v", filepath.Base(path), err)
+		}
+		if release, err := lockPanelUpdateDatabase(opts, syscall.LOCK_EX); err == nil || IsPanelUpdateBusy(err) {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("install stage failed to block an orphaned %s: %v", filepath.Base(path), err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -786,6 +843,40 @@ func TestWithdrawnAutoUpdateCandidateClearsBothClocks(t *testing.T) {
 		if _, wait := shouldWaitForReleaseDelay(got, "v2.2.10"); !wait {
 			t.Fatalf("reappearing release bypassed maturity after withdrawal %d", withdrawn)
 		}
+	}
+}
+
+func TestAutoUpdateRetriesMaintenanceContentionAfterReleaseLookup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the panel updater runs on Linux")
+	}
+	for _, tc := range []struct {
+		name string
+		lock *sync.Mutex
+	}{{"manual update", &panelUpdateMu}, {"panel maintenance", &panelLifecycleMu}} {
+		t.Run(tc.name, func(t *testing.T) {
+			openTestDB(t)
+			const target = "v2.2.10"
+			setSecuritySetting("panel_auto_update_enabled", "true")
+			setSecuritySetting("panel_auto_update_window", "00:00-23:59")
+			recordPanelUpdateStage("auto", target, "resolve_assets", "failed", "previous attempt")
+			setSecuritySetting("panel_auto_update_last_attempt_at", time.Now().Add(-48*time.Hour).Format(time.RFC3339))
+			if _, err := database.GetDB().Exec(`UPDATE security_settings SET updated_at=datetime('now','-2 days') WHERE skey='panel_auto_update_last_target_version'`); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.lock.Lock()
+				t.Cleanup(tc.lock.Unlock)
+				fmt.Fprintf(w, `{"tag_name":%q,"assets":[{"name":"ols-wpanel-linux-%s.sha256.sig","browser_download_url":"unused"}]}`, target, runtime.GOARCH)
+			}))
+			defer server.Close()
+			setSecuritySetting("github_proxy", server.URL)
+			runPanelAutoUpdateCheck("v2.2.9", "", nil)
+			got := readAutoUpdateSettings()
+			if got.LastStage != "busy" || !got.LastCheckAt.IsZero() || !shouldFetchForAutoUpdate(got, time.Now()) {
+				t.Fatalf("busy update was not scheduled for retry: %+v", got)
+			}
+		})
 	}
 }
 

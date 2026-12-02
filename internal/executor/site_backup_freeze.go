@@ -320,6 +320,8 @@ func (f *siteBackupFreeze) save(phase string) error {
 }
 
 func beginSiteBackupFreeze(ctx context.Context, site *models.Website, manifest *models.SiteBackupManifest, dir, password string) (*siteBackupFreeze, error) {
+	releaseWriter := lockSiteVHostWrite(site.ID)
+	defer releaseWriter()
 	f := &siteBackupFreeze{site: site, manifest: manifest, dir: dir, password: password}
 	locks, err := acquireSiteBackupCronLocks(ctx, site)
 	if err != nil {
@@ -644,6 +646,8 @@ func (f *siteBackupFreeze) releaseReadOnly() error {
 }
 
 func (f *siteBackupFreeze) thaw(ctx context.Context) error {
+	releaseWriter := lockSiteVHostWrite(f.site.ID)
+	defer releaseWriter()
 	current, err := loadSiteBackupWebsite(ctx, database.GetDB(), f.site.ID)
 	if err != nil {
 		return err

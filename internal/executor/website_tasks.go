@@ -556,14 +556,17 @@ func removeWebsiteSystemUserWith(name string, lookup func(string) (*user.User, e
 
 func executeDeleteSite(task *Task) TaskResult {
 	payload, ok := task.Payload.(*DeleteSitePayload)
-	if !ok {
+	if !ok || payload == nil {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
-	site := payload.Site
-	if !TryAcquireSiteOpLock(site.ID, "delete") {
-		return TaskResult{Success: false, Message: "网站维护操作尚未结束"}
+	site, release, err := lockCurrentVHostSite(payload.Site, "delete")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
 	}
-	defer ReleaseSiteOpLock(site.ID)
+	defer release()
+	if site.Domain != payload.Site.Domain {
+		return TaskResult{Message: "网站主域名已变化，请刷新后重试"}
+	}
 	if blocked, err := database.IsAIDevelopmentAccessBlocking(context.Background(), database.GetDB(), int64(site.ID)); err != nil {
 		return TaskResult{Success: false, Message: "检查 AI 开发授权失败"}
 	} else if blocked {
@@ -771,10 +774,17 @@ func deleteSiteAndAssociatedCronJobs(db *sql.DB, siteID int) (bool, error) {
 
 func executePauseSite(task *Task) TaskResult {
 	payload, ok := task.Payload.(*PauseSitePayload)
-	if !ok {
+	if !ok || payload == nil {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
-	site := payload.Site
+	site, release, err := lockCurrentVHostSite(payload.Site, "pause")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
+	}
+	defer release()
+	if site.Domain != payload.Site.Domain {
+		return TaskResult{Message: "网站主域名已变化，请刷新后重试"}
+	}
 	if locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain); err != nil {
 		return TaskResult{Success: false, Message: "检查站点迁移锁失败"}
 	} else if locked {
@@ -837,10 +847,17 @@ func executePauseSite(task *Task) TaskResult {
 
 func executeEnableSite(task *Task) TaskResult {
 	payload, ok := task.Payload.(*EnableSitePayload)
-	if !ok {
+	if !ok || payload == nil {
 		return TaskResult{Success: false, Message: "任务参数类型错误"}
 	}
-	site := payload.Site
+	site, release, err := lockCurrentVHostSite(payload.Site, "enable")
+	if err != nil {
+		return TaskResult{Message: err.Error()}
+	}
+	defer release()
+	if site.Domain != payload.Site.Domain || site.Status != payload.Site.Status {
+		return TaskResult{Message: "网站域名或状态已变化，请刷新后重试"}
+	}
 	if locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain); err != nil {
 		return TaskResult{Success: false, Message: "检查站点迁移锁失败"}
 	} else if locked {

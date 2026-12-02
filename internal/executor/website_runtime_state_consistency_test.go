@@ -67,7 +67,12 @@ func TestPauseSiteDatabaseFailureLeavesOpenLiteSpeedUntouched(t *testing.T) {
 
 func TestPauseAndEnableSiteCommitMatchingDatabaseAndLinkState(t *testing.T) {
 	site, enabledPath := setupWebsiteRuntimeStateTest(t, models.StatusActive, true)
-	runWebsiteStateOLSReload = func() ([]byte, error) { return nil, nil }
+	runWebsiteStateOLSReload = func() ([]byte, error) {
+		if _, held := vhostWriters.Load(site.ID); !held || !SiteOpLocked(site.ID) {
+			t.Fatal("status transition released the site before runtime publication")
+		}
+		return nil, nil
+	}
 	if result := executePauseSite(&Task{Payload: &PauseSitePayload{Site: site}}); !result.Success {
 		t.Fatalf("pause result=%+v", result)
 	}
@@ -87,6 +92,25 @@ func TestPauseAndEnableSiteCommitMatchingDatabaseAndLinkState(t *testing.T) {
 	}
 	if target, err := os.Readlink(enabledPath); err != nil || filepath.Clean(target) != filepath.Clean(site.OLSVHostConfigPath) {
 		t.Fatalf("enabled target=%q err=%v", target, err)
+	}
+}
+
+func TestQueuedPauseAfterRenameKeepsCurrentSiteActive(t *testing.T) {
+	site, enabled := setupWebsiteRuntimeStateTest(t, models.StatusActive, true)
+	if _, err := database.GetDB().Exec("UPDATE websites SET domain='renamed.example.com' WHERE id=?", site.ID); err != nil {
+		t.Fatal(err)
+	}
+	runWebsiteStateOLSReload = func() ([]byte, error) { t.Fatal("stale pause reloaded OpenLiteSpeed"); return nil, nil }
+	result := executePauseSite(&Task{Payload: &PauseSitePayload{Site: site}})
+	if result.Success || !strings.Contains(result.Message, "主域名已变化") {
+		t.Fatalf("queued pause did not reject a renamed site: %+v", result)
+	}
+	var status string
+	if err := database.GetDB().QueryRow("SELECT status FROM websites WHERE id=?", site.ID).Scan(&status); err != nil || status != "active" {
+		t.Fatalf("renamed site status = %q, error = %v", status, err)
+	}
+	if _, err := os.Readlink(enabled); err != nil {
+		t.Fatal(err)
 	}
 }
 

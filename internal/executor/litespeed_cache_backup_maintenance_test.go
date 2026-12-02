@@ -104,7 +104,32 @@ func TestRegenerateSiteOLSConfigPreservesBackupMaintenance(t *testing.T) {
 	if err := RegenerateSiteOLSConfig(id); err != nil {
 		t.Fatal(err)
 	}
+	if err := UpdateSiteLiteSpeedCache(id, 1, 600); err == nil {
+		t.Fatal("cache update accepted during backup maintenance")
+	}
+	if err := ClearSiteCache(id); err == nil {
+		t.Fatal("cache purge accepted during backup maintenance")
+	}
 	assertPreserved()
+}
+
+func TestInterruptedDeletionCannotRepublishRemovedConfig(t *testing.T) {
+	openTestDB(t)
+	path := filepath.Join(t.TempDir(), "deleted.conf")
+	id := insertRegenTestWebsite(t, "deleted.example.com", path, "deleting")
+	if err := RegenerateSiteOLSConfig(id); err != nil {
+		t.Fatalf("rebuild should skip the deleted configuration: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("deleted vhost was recreated: %v", err)
+	}
+	_, release, err := lockSiteVHostSettings(&models.Website{ID: id}, "enable_ssl")
+	if release != nil {
+		release()
+	}
+	if err == nil || !strings.Contains(err.Error(), "正在删除") {
+		t.Fatalf("certificate operation did not reject deletion: %v", err)
+	}
 }
 
 func TestRegenerateAllSitesOLSConfigsPreservesBackupMaintenance(t *testing.T) {

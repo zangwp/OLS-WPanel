@@ -11,7 +11,47 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/zangwp/OLS-WPanel/internal/database"
+	"github.com/zangwp/OLS-WPanel/internal/executor"
 )
+
+func TestCacheSettingEndpointsShareSiteOperation(t *testing.T) {
+	setupCacheHelperTestDB(t)
+	oldUpdate := updateSiteLiteSpeedCache
+	var publications int
+	updateSiteLiteSpeedCache = func(id, enabled, ttl int) error {
+		if id != 1 || !executor.SiteOpLocked(id) || ttl != 600 {
+			t.Fatalf("unexpected publication id=%d ttl=%d", id, ttl)
+		}
+		publications++
+		return nil
+	}
+	t.Cleanup(func() { updateSiteLiteSpeedCache = oldUpdate })
+	router := gin.New()
+	router.PUT("/api/cache", (&CacheHelperHandler{}).UpdateCacheSettings)
+	router.PUT("/api/sites/:id/cache", (&WebsiteHandler{}).UpdateCache)
+	for _, path := range []string{"/api/cache", "/api/sites/1/cache"} {
+		send := func() int {
+			req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(`{"domain":"example.com","ttl":600}`))
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-OLS-WPanel-Key", "secret")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			return rec.Code
+		}
+		if !executor.TryAcquireSiteOpLock(1, "wp_settings") {
+			t.Fatal("could not start optimizer operation")
+		}
+		busy := send()
+		executor.ReleaseSiteOpLock(1)
+		if busy != http.StatusConflict || send() != http.StatusOK || executor.SiteOpLocked(1) {
+			t.Fatalf("cache setting operation did not recover after conflict for %s", path)
+		}
+	}
+	if publications != 2 {
+		t.Fatalf("publications=%d, want one successful update per endpoint", publications)
+	}
+}
 
 func TestUpdateCacheSettingsReportsOpenLiteSpeedPublishFailure(t *testing.T) {
 	setupCacheHelperTestDB(t)

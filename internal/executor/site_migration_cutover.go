@@ -126,10 +126,11 @@ func NewSiteMigrationCutoverService(db *sql.DB) (*SiteMigrationCutoverService, e
 }
 
 func (s *SiteMigrationCutoverService) InstallTargetMarker(ctx context.Context, migrationSiteID string) error {
-	state, err := s.loadCutoverState(ctx, migrationSiteID, "awaiting_cutover")
+	state, release, err := s.lockCutoverVHost(ctx, migrationSiteID, "awaiting_cutover")
 	if err != nil {
 		return err
 	}
+	defer release()
 	issued := s.now().UTC().Unix()
 	marker := SiteMigrationMarkerResponse{Task: migrationSiteID, Role: "target", IssuedAt: issued}
 	marker.Signature = signSiteMigrationMarker(state.MarkerKey, state.MarkerToken, marker)
@@ -302,10 +303,11 @@ func (s *SiteMigrationCutoverService) ResumeActivation(ctx context.Context, migr
 	if stage != "activating_target" {
 		return errors.New("cutover activation unavailable")
 	}
-	state, err := s.loadCutoverState(ctx, migrationSiteID, "activating_target")
+	state, release, err := s.lockCutoverVHost(ctx, migrationSiteID, "activating_target")
 	if err != nil {
 		return err
 	}
+	defer release()
 	_, _ = s.db.ExecContext(ctx, `UPDATE site_migration_sites SET status='running',error_code='',updated_at=? WHERE id=? AND stage='activating_target' AND status='failed_retryable'`, s.now().UTC(), migrationSiteID)
 	if state.SiteType == "wordpress" {
 		if err := s.ops.RestoreWordPressCron(state.StagingRoot, state.WebRoot, state.SystemUser); err != nil {
@@ -335,6 +337,23 @@ type siteMigrationCutoverState struct {
 	OLSVHostPath, EnabledPath, StagingRoot string
 	MarkerToken, MarkerKey                 string
 	SiteID                                 int64
+}
+
+func (s *SiteMigrationCutoverService) lockCutoverVHost(ctx context.Context, migrationSiteID, stage string) (siteMigrationCutoverState, func(), error) {
+	var id int
+	if err := s.db.QueryRowContext(ctx, "SELECT target_site_id FROM site_migration_sites WHERE id=?", migrationSiteID).Scan(&id); err != nil {
+		return siteMigrationCutoverState{}, nil, err
+	}
+	release := lockSiteVHostWrite(id)
+	state, err := s.loadCutoverState(ctx, migrationSiteID, stage)
+	if err == nil && state.SiteID != int64(id) {
+		err = errors.New("cutover target changed")
+	}
+	if err != nil {
+		release()
+		return siteMigrationCutoverState{}, nil, err
+	}
+	return state, release, nil
 }
 
 func (s *SiteMigrationCutoverService) loadCutoverState(ctx context.Context, migrationSiteID, stage string) (siteMigrationCutoverState, error) {

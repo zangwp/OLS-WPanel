@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +28,6 @@ func backupDatabaseAt(backupDir string, now time.Time, syncDir func(string) erro
 		return "", fmt.Errorf("创建备份目录失败: %w", err)
 	}
 
-	ts := now.Format("20060102_150405")
 	file, err := os.CreateTemp(backupDir, ".panel-backup-*")
 	if err != nil {
 		return "", fmt.Errorf("创建备份临时文件失败: %w", err)
@@ -50,10 +50,15 @@ func backupDatabaseAt(backupDir string, now time.Time, syncDir func(string) erro
 	if err := errors.Join(snapshot.Sync(), snapshot.Close()); err != nil {
 		return "", fmt.Errorf("写入备份文件失败: %w", err)
 	}
-	for collision := 0; collision < 10000; collision++ {
-		name := fmt.Sprintf("panel_%s.db", ts)
+	prefix := "panel_" + now.Format("20060102_150405")
+	next, err := nextBackupSequence(backupDir, prefix)
+	if err != nil {
+		return "", err
+	}
+	for collision := next; collision < 10000; collision++ {
+		name := prefix + ".db"
 		if collision > 0 {
-			name = fmt.Sprintf("panel_%s_%09d.db", ts, collision)
+			name = fmt.Sprintf("%s_%09d.db", prefix, collision)
 		}
 		candidate := filepath.Join(backupDir, name)
 		if err := os.Link(staged, candidate); os.IsExist(err) {
@@ -69,13 +74,41 @@ func backupDatabaseAt(backupDir string, now time.Time, syncDir func(string) erro
 	return "", fmt.Errorf("同一时间的备份文件过多，请稍后重试")
 }
 
+// Continue after the newest sequence even if retention removed earlier names.
+func nextBackupSequence(dir, prefix string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	next := 0
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".db")
+		if !ok {
+			continue
+		}
+		if name == prefix {
+			next = max(next, 1)
+		}
+		digits, ok := strings.CutPrefix(name, prefix+"_")
+		if !ok || len(digits) != 9 {
+			continue
+		}
+		if n, err := strconv.ParseUint(digits, 10, 32); err == nil && n < 10000 {
+			next = max(next, int(n)+1)
+		}
+	}
+	return next, nil
+}
+
 func ensureBackupDirectory(dir string, syncDir func(string) error) error {
 	info, err := os.Stat(dir)
 	if err == nil {
 		if !info.IsDir() {
 			return fmt.Errorf("%s 不是目录", dir)
 		}
-		return nil
+		// A preceding attempt may have created this directory and then failed
+		// to flush its entry. Retry that flush before trusting the directory.
+		return syncDir(filepath.Dir(dir))
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -107,10 +140,11 @@ func syncBackupDirectory(dir string) error {
 
 // DBBackupInfo describes a panel database backup file.
 type DBBackupInfo struct {
-	Filename  string `json:"filename"`
-	Size      int64  `json:"size"`
-	SizeText  string `json:"size_text"`
-	CreatedAt string `json:"created_at"`
+	Filename   string `json:"filename"`
+	Size       int64  `json:"size"`
+	SizeText   string `json:"size_text"`
+	CreatedAt  string `json:"created_at"`
+	modifiedAt time.Time
 }
 
 // ListDBBackups lists panel database backups from newest to oldest.
@@ -145,14 +179,20 @@ func ListDBBackups(backupDir string) ([]DBBackupInfo, error) {
 		}
 
 		backups = append(backups, DBBackupInfo{
-			Filename:  e.Name(),
-			Size:      info.Size(),
-			SizeText:  formatDBSize(info.Size()),
-			CreatedAt: displayTime,
+			Filename:   e.Name(),
+			Size:       info.Size(),
+			SizeText:   formatDBSize(info.Size()),
+			CreatedAt:  displayTime,
+			modifiedAt: info.ModTime(),
 		})
 	}
 
 	sort.Slice(backups, func(i, j int) bool {
+		// Filenames use the host's local time, which can move backwards
+		// after a timezone change or at the end of daylight saving time.
+		if !backups[i].modifiedAt.Equal(backups[j].modifiedAt) {
+			return backups[i].modifiedAt.After(backups[j].modifiedAt)
+		}
 		return backups[i].Filename > backups[j].Filename
 	})
 

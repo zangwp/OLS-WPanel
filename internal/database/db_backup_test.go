@@ -135,6 +135,53 @@ func TestBackupDatabaseRapidSameSecondSnapshotsRemainDistinctAndOrdered(t *testi
 	}
 }
 
+func TestBackupAfterRetentionKeepsNewestSameSecondSnapshot(t *testing.T) {
+	dir, db := setupPanelBackupTestDB(t)
+	now := time.Now()
+	const keep = 7
+	var latest string
+	for i := range keep + 3 {
+		if _, err := db.Exec("UPDATE sample SET value = ?", fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		latest, err = backupDatabaseAt(dir, now, syncBackupDirectory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		CleanupOldDBBackups(dir, keep)
+	}
+	backups, err := ListDBBackups(dir)
+	if err != nil || len(backups) != keep || backups[0].Filename != filepath.Base(latest) {
+		t.Fatalf("latest backup %q missing or out of order after retention: %+v; err=%v", latest, backups, err)
+	}
+	for i, backup := range backups {
+		if got, want := panelBackupSample(t, filepath.Join(dir, backup.Filename)), fmt.Sprint(keep+2-i); got != want {
+			t.Fatalf("backup %d contains %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestBackupRetentionAfterTimezoneChange(t *testing.T) {
+	dir, _ := setupPanelBackupTestDB(t)
+	before := time.Date(2026, 12, 2, 15, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	after := before.Add(time.Minute).UTC()
+	for _, instant := range []time.Time{before, after} {
+		name, err := backupDatabaseAt(dir, instant, syncBackupDirectory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, instant, instant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	CleanupOldDBBackups(dir, 1)
+	backups, err := ListDBBackups(dir)
+	if err != nil || len(backups) != 1 || backups[0].Filename != "panel_20261202_070100.db" {
+		t.Fatalf("fresh backup lost after switching to UTC: %+v, %v", backups, err)
+	}
+}
+
 func TestBackupDatabaseFailureOnlyCleansItsReservedFile(t *testing.T) {
 	dir, db := setupPanelBackupTestDB(t)
 	now := time.Date(2026, 10, 10, 2, 30, 0, 0, time.Local)
@@ -180,10 +227,10 @@ func TestBackupDirectorySyncFailurePreservesVerifiedCopies(t *testing.T) {
 	}
 	writeError := errors.New("directory writeback failed")
 	result, err := backupDatabaseAt(dir, now, func(path string) error {
-		if path != dir {
-			t.Fatalf("unexpected directory %q", path)
+		if path == dir {
+			return writeError
 		}
-		return writeError
+		return syncBackupDirectory(path)
 	})
 	if result != "" || !errors.Is(err, writeError) {
 		t.Fatalf("reported successful backup after sync failure: %q, %v", result, err)
@@ -210,8 +257,36 @@ func TestNewBackupDirectorySyncsParentsBeforePublication(t *testing.T) {
 		synced = append(synced, path)
 		return syncBackupDirectory(path)
 	})
-	if err != nil || len(synced) != 3 || synced[0] != filepath.Dir(dir) || synced[1] != dir || synced[2] != nested {
+	if err != nil || len(synced) != 4 || synced[0] != filepath.Dir(filepath.Dir(dir)) || synced[1] != filepath.Dir(dir) || synced[2] != dir || synced[3] != nested {
 		t.Fatalf("synced %v, error %v", synced, err)
+	}
+}
+
+func TestBackupRetriesUnsyncedDirectoryCreation(t *testing.T) {
+	for _, failAtLeaf := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leaf=%t", failAtLeaf), func(t *testing.T) {
+			dir, _ := setupPanelBackupTestDB(t)
+			nested := filepath.Join(dir, "nested")
+			parent := filepath.Dir(dir)
+			if failAtLeaf {
+				parent = dir
+			}
+			failure := errors.New("parent sync failed")
+			reject := func(path string) error {
+				if path == parent {
+					return failure
+				}
+				return syncBackupDirectory(path)
+			}
+			for range 2 {
+				if name, err := backupDatabaseAt(nested, time.Now(), reject); name != "" || !errors.Is(err, failure) {
+					t.Fatalf("backup accepted after directory sync failure: %q, %v", name, err)
+				}
+			}
+			if name, err := BackupDatabase(nested); name == "" || err != nil {
+				t.Fatalf("backup not retried after storage recovered: %q, %v", name, err)
+			}
+		})
 	}
 }
 

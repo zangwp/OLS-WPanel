@@ -97,7 +97,12 @@ func TestSiteBackupThawPreservesMaintenanceFingerprintAcrossTemplateUpgrade(t *t
 					}
 					return nil, nil
 				}
-				siteBackupWriteVHost = func(path string, data []byte, mode os.FileMode) error { return os.WriteFile(path, data, mode) }
+				siteBackupWriteVHost = func(path string, data []byte, mode os.FileMode) error {
+					if _, held := vhostWriters.Load(f.site.ID); !held {
+						t.Fatal("recovery wrote a virtual host without excluding background rebuilds")
+					}
+					return os.WriteFile(path, data, mode)
+				}
 				siteBackupStopUser = func(context.Context, *models.Website) error { return nil }
 				siteBackupVerifyTraffic = func(_ context.Context, _ *models.Website, _ string, inMaintenance bool) error {
 					if inMaintenance {

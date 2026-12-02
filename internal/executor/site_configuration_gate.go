@@ -31,6 +31,18 @@ func lockSiteVHostWrite(id int) func() {
 // All settings used for rendering must come from the same site operation, even
 // when a queue payload was created before another operation finished.
 func lockSiteVHostSettings(snapshot *models.Website, operation string) (*models.Website, func(), error) {
+	site, release, err := lockCurrentVHostSite(snapshot, operation)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkEditableVHostSite(site); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return site, release, nil
+}
+
+func lockCurrentVHostSite(snapshot *models.Website, operation string) (*models.Website, func(), error) {
 	if snapshot == nil || snapshot.ID <= 0 {
 		return nil, nil, errors.New("网站不存在")
 	}
@@ -43,7 +55,7 @@ func lockSiteVHostSettings(snapshot *models.Website, operation string) (*models.
 		unlockWriter()
 		ReleaseSiteOpLock(id)
 	}
-	site, err := readEditableVHostSite(id)
+	site, err := database.WebsiteByID(context.Background(), database.GetDB(), id)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -53,26 +65,23 @@ func lockSiteVHostSettings(snapshot *models.Website, operation string) (*models.
 
 var ErrVHostSiteBusy = errors.New("该网站正在执行其它维护操作，请稍后重试")
 
-func readEditableVHostSite(id int) (*models.Website, error) {
-	ctx := context.Background()
-	site, err := database.WebsiteByID(ctx, database.GetDB(), id)
-	if err != nil {
-		return nil, err
-	}
+func checkEditableVHostSite(site *models.Website) error {
 	switch site.Status {
 	case models.StatusPaused:
-		return nil, errors.New("网站已暂停，请先启用网站再修改此设置")
+		return errors.New("网站已暂停，请先启用网站再修改此设置")
 	case models.StatusMigrated:
-		return nil, errors.New("网站已迁移，请先恢复网站再修改此设置")
+		return errors.New("网站已迁移，请先恢复网站再修改此设置")
+	case models.StatusDeleting:
+		return errors.New("网站正在删除，无法修改此设置")
 	}
-	locked, err := SiteMigrationLocked(ctx, id, site.Domain)
+	locked, err := SiteMigrationLocked(context.Background(), site.ID, site.Domain)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if locked {
-		return nil, errors.New("网站正在搬家迁移中")
+		return errors.New("网站正在搬家迁移中")
 	}
-	return site, loadVHostSettings(site)
+	return loadVHostSettings(site)
 }
 
 func loadVHostSettings(site *models.Website) error {

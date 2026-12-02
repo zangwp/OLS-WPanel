@@ -2393,6 +2393,11 @@ func (h *WebsiteHandler) UpdateCache(c *gin.Context) {
 	if req.Enabled {
 		enabled = 1
 	}
+	if !executor.TryAcquireSiteOpLock(id, "wp_settings") {
+		c.JSON(http.StatusConflict, models.ErrorResponse(i18n.TE(c.Request, "maintenance.operation_unavailable")))
+		return
+	}
+	defer executor.ReleaseSiteOpLock(id)
 	if err := updateSiteLiteSpeedCache(id, enabled, req.TTL); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("缓存设置未生效: "+err.Error()))
 		return
@@ -3160,10 +3165,16 @@ func (h *CacheHelperHandler) UpdateCacheSettings(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse("参数错误"))
 		return
 	}
-	if !h.checkAPIKey(req.Domain, c) {
+	site, ok := h.pluginSiteByDomain(req.Domain, c)
+	if !ok {
 		c.JSON(http.StatusUnauthorized, models.ErrorResponse("API Key 无效"))
 		return
 	}
+	if !executor.TryAcquireSiteOpLock(site.ID, "wp_settings") {
+		c.JSON(http.StatusConflict, models.ErrorResponse(i18n.TE(c.Request, "maintenance.operation_unavailable")))
+		return
+	}
+	defer executor.ReleaseSiteOpLock(site.ID)
 	if req.TTL < 10 {
 		req.TTL = 300
 	}
@@ -3171,13 +3182,12 @@ func (h *CacheHelperHandler) UpdateCacheSettings(c *gin.Context) {
 		req.TTL = 86400
 	}
 	db := database.GetDB()
-	var siteID int
 	var enabled int
-	if err := db.QueryRow("SELECT id, litespeed_cache_enabled FROM websites WHERE (domain = ? OR (char(10) || aliases || char(10)) LIKE ('%' || char(10) || ? || char(10) || '%') ESCAPE '\\')", req.Domain, escapeLike(req.Domain)).Scan(&siteID, &enabled); err != nil {
+	if err := db.QueryRow("SELECT litespeed_cache_enabled FROM websites WHERE id=? AND plugin_api_key=? AND (domain = ? OR (char(10) || aliases || char(10)) LIKE ('%' || char(10) || ? || char(10) || '%') ESCAPE '\\')", site.ID, c.GetHeader("X-OLS-WPanel-Key"), req.Domain, escapeLike(req.Domain)).Scan(&enabled); err != nil {
 		c.JSON(http.StatusNotFound, models.ErrorResponse("网站不存在"))
 		return
 	}
-	if err := updateSiteLiteSpeedCache(siteID, enabled, req.TTL); err != nil {
+	if err := updateSiteLiteSpeedCache(site.ID, enabled, req.TTL); err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse("TTL 更新未生效: "+err.Error()))
 		return
 	}

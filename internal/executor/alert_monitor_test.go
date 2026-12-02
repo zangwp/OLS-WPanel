@@ -780,6 +780,21 @@ func TestPanelUpdateFetchFailuresAreUnknown(t *testing.T) {
 			t.Fatalf("result=%+v, want unknown", result)
 		}
 	})
+	t.Run("configured proxy returns an ineligible tag", func(t *testing.T) {
+		openTestDB(t)
+		const proxy = "https://proxy.example"
+		setSecuritySetting("github_proxy", proxy)
+		fetchLatestPanelReleaseForAlert = func(got string) (*GithubRelease, error) {
+			if got != proxy {
+				t.Fatalf("alert used proxy %q", got)
+			}
+			return &GithubRelease{TagName: "v2.01.2"}, nil
+		}
+		result := checkPanelUpdateState()
+		if result.state != alertCheckUnknown || result.err == nil {
+			t.Fatalf("ineligible tag triggered an update alert: %+v", result)
+		}
+	})
 }
 
 func TestWPFakeSearchBotFailuresAreUnknown(t *testing.T) {

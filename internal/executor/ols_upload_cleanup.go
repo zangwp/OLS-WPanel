@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -130,21 +131,21 @@ func existingOLSUploadCleanupPolicy(rules []byte) (protected, conflict bool) {
 	nameInUse := false
 	exclusionDepth, cleanupDepth := 0, 0
 	for line := range strings.SplitSeq(string(rules), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		if strings.HasPrefix(fields[0], "#") {
-			if fields[0] == "#" && path.Base(fields[1]) == olsUploadCleanupFile {
+		if header, ok := strings.CutPrefix(strings.TrimSpace(line), "#"); ok {
+			if path.Base(strings.TrimSpace(header)) == olsUploadCleanupFile {
 				nameInUse = true
 			}
+			continue
+		}
+		fields := tmpfilesRuleFields(line)
+		if len(fields) < 2 {
 			continue
 		}
 		// Periodic systemd-tmpfiles --clean ignores boot-only directives.
 		if strings.Contains(fields[0], "!") {
 			continue
 		}
-		rulePath := strings.Trim(fields[1], `"'`)
+		rulePath := strings.ReplaceAll(fields[1], "[!", "[^")
 		if relative, ok := strings.CutPrefix(rulePath, "%T/"); ok {
 			rulePath = "/tmp/" + relative
 		} else if rulePath == "%T" {
@@ -155,7 +156,7 @@ func existingOLSUploadCleanupPolicy(rules []byte) (protected, conflict bool) {
 			continue
 		}
 		directive := strings.TrimRight(fields[0], "+-=~^")
-		hasAge := len(fields) >= 6 && strings.Trim(fields[5], `"'`) != "-"
+		hasAge := len(fields) >= 6 && fields[5] != "-"
 		if directive == "x" && !hasAge {
 			exclusionDepth = max(exclusionDepth, swapAncestorMatchDepth(rulePath))
 			continue
@@ -174,6 +175,61 @@ func existingOLSUploadCleanupPolicy(rules []byte) (protected, conflict bool) {
 	}
 	protected = exclusionDepth > cleanupDepth
 	return protected, conflict || (nameInUse && !protected)
+}
+
+// Read the six policy fields, including quoted words and C-style escapes.
+// The remaining argument belongs to the directive, not to its age or path.
+func tmpfilesRuleFields(line string) []string {
+	var fields []string
+	for len(fields) < 6 {
+		line = strings.TrimLeft(line, " \t\r")
+		if line == "" {
+			break
+		}
+		var word strings.Builder
+		var quote byte
+		for len(line) > 0 {
+			c := line[0]
+			if c == '\\' {
+				if len(line) >= 2 && strings.ContainsRune("s'\"", rune(line[1])) {
+					c = line[1]
+					if c == 's' {
+						c = ' '
+					}
+					word.WriteByte(c)
+					line = line[2:]
+					continue
+				}
+				r, wide, rest, err := strconv.UnquoteChar(line, 0)
+				if err != nil || r == 0 {
+					return nil
+				}
+				if wide {
+					word.WriteRune(r)
+				} else {
+					word.WriteByte(byte(r))
+				}
+				line = rest
+				continue
+			}
+			if quote == 0 && (c == ' ' || c == '\t' || c == '\r') {
+				break
+			}
+			line = line[1:]
+			if quote == 0 && (c == '"' || c == '\'') {
+				quote = c
+			} else if c == quote {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		}
+		if quote != 0 {
+			return nil
+		}
+		fields = append(fields, word.String())
+	}
+	return fields
 }
 
 // A more specific cleanup root can be processed independently of a broader exclusion.

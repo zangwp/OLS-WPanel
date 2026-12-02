@@ -63,6 +63,10 @@ func (s *siteMigrationStore) acquireLock(ctx context.Context, migrationSiteID st
 			return errSiteMigrationBusy
 		}
 		defer ReleaseSiteOpLock(*siteID)
+		// Drain any rebuild that read this source as an ordinary active site
+		// before publishing the migration reservation.
+		releaseWriter := lockSiteVHostWrite(*siteID)
+		defer releaseWriter()
 		nullableSiteID = *siteID
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO site_migration_locks

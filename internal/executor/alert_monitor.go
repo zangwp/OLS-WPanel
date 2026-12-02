@@ -1434,7 +1434,7 @@ func checkPanelUpdateState() alertCheckResult {
 	}
 	panelUpdateCache.mu.Unlock()
 
-	latest, err := fetchLatestPanelReleaseForAlert("")
+	latest, err := fetchLatestPanelReleaseForAlert(readSecuritySetting("github_proxy"))
 	if err != nil {
 		return unknownAlertCheck(fmt.Errorf("fetch panel release metadata: %w", err))
 	}
@@ -1443,7 +1443,11 @@ func checkPanelUpdateState() alertCheckResult {
 	}
 
 	msg := ""
-	if CompareVersions(latest.TagName, panelCurrentVersion) > 0 {
+	available, err := PanelUpdateAvailable(panelCurrentVersion, latest.TagName)
+	if err != nil {
+		return unknownAlertCheck(err)
+	}
+	if available {
 		msg = fmt.Sprintf("面板有新版本 %s 可用，当前版本 %s。建议尽快到面板设置页更新，避免跨多个版本升级。", latest.TagName, panelCurrentVersion)
 	}
 

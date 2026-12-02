@@ -37,6 +37,10 @@ func (h *UpdateHandler) Check(c *gin.Context) {
 		func(ctx context.Context) (*executor.GithubRelease, error) {
 			return executor.FetchLatestPanelReleaseContext(ctx, proxy)
 		})
+	var hasUpdate bool
+	if err == nil {
+		hasUpdate, err = executor.PanelUpdateAvailable(h.CurrentVersion, latest.TagName)
+	}
 	if err != nil {
 		c.JSON(http.StatusOK, models.SuccessResponse(gin.H{
 			"current_version": h.CurrentVersion,
@@ -47,7 +51,6 @@ func (h *UpdateHandler) Check(c *gin.Context) {
 		return
 	}
 
-	hasUpdate := executor.CompareVersions(latest.TagName, h.CurrentVersion) > 0
 	notes := latest.Body
 	if idx := strings.Index(notes, "**Full Changelog**"); idx >= 0 {
 		notes = strings.TrimSpace(notes[:idx])
@@ -102,7 +105,7 @@ func (h *UpdateHandler) Update(c *gin.Context) {
 			return
 		}
 		code := http.StatusInternalServerError
-		if errors.Is(err, executor.ErrPanelOperationsBusy) || errors.Is(err, executor.ErrPanelOperationsClosed) || strings.Contains(err.Error(), "已有更新任务") {
+		if executor.IsPanelUpdateBusy(err) {
 			code = http.StatusConflict
 		} else if strings.Contains(err.Error(), "已经是最新版本") || strings.Contains(err.Error(), "仅支持 Linux") {
 			code = http.StatusBadRequest

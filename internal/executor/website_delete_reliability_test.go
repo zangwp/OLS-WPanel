@@ -37,6 +37,10 @@ func setupWebsiteDeleteReliabilityTest(t *testing.T) *models.Website {
 		WebRoot: filepath.Join(cfg.Paths.WWWRoot, "delete"), LogDir: filepath.Join(cfg.Paths.WWWLogs, "delete"),
 		LSPHPSocketPath:    filepath.Join(cfg.Paths.LSPHPSocketDir, "delete.sock"),
 		OLSVHostConfigPath: filepath.Join(cfg.Paths.OLSVHostsAvailable, "delete.conf"), DBName: "db1", DBUser: "u1"}
+	if _, err := database.GetDB().Exec(`UPDATE websites SET web_root=?,log_dir=?,lsphp_socket_path=?,ols_vhost_config_path=?,system_user=?,db_name=?,db_user=? WHERE id=?`,
+		site.WebRoot, site.LogDir, site.LSPHPSocketPath, site.OLSVHostConfigPath, site.SystemUser, site.DBName, site.DBUser, site.ID); err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{site.WebRoot, site.LogDir, cfg.Paths.OLSVHostsAvailable, cfg.Paths.OLSVHostsEnabled} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)

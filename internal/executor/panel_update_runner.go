@@ -130,11 +130,11 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		return nil, fmt.Errorf("仅支持 Linux 服务器更新")
 	}
 	if !panelUpdateMu.TryLock() {
-		return nil, fmt.Errorf("已有更新任务正在执行，请稍后再试")
+		return nil, errPanelMaintenanceBusy
 	}
 	defer panelUpdateMu.Unlock()
 	if !panelLifecycleMu.TryLock() {
-		return nil, fmt.Errorf("已有面板维护操作正在执行，请稍后再试")
+		return nil, errPanelMaintenanceBusy
 	}
 	defer panelLifecycleMu.Unlock()
 	releaseOperations, err := panelOperations.beginUpdate()
@@ -147,6 +147,15 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 			releaseOperations()
 		}
 	}()
+	if opts.Config != nil {
+		// Download outside the maintenance lock. Recheck under the exclusive
+		// lock immediately before backing up and replacing the installation.
+		releaseDB, err := lockPanelUpdateDatabase(opts, syscall.LOCK_SH)
+		if err != nil {
+			return nil, err
+		}
+		releaseDB()
+	}
 	watchdogPlanPath := ""
 	watchdogPlanTransferred := false
 	watchdogPlanPreserve := false
@@ -156,17 +165,6 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 			removePanelUpdateDBSnapshot(opts.Config.Panel.DataDir, pinnedDBPath)
 		}
 	}()
-	if PendingPanelInstallRepairPath(opts.Config) != "" {
-		return nil, errPanelDatabaseBusy
-	}
-	if opts.Config != nil && PendingPanelDBRestorePath(opts.Config) != "" {
-		return nil, fmt.Errorf("面板数据库恢复正在执行或等待人工处理，暂不能更新")
-	}
-	if opts.UseWatchdog && opts.Config != nil {
-		if err := checkNoPendingRollbackPlan(rollbackPlanPath(opts.Config)); err != nil {
-			return nil, err
-		}
-	}
 
 	resetPanelUpdateStatus()
 	trigger := opts.Trigger
@@ -190,13 +188,11 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 	if latest == nil || latest.TagName == "" {
 		return nil, panelUpdateFail(trigger, "", "fetch_release", "获取版本信息失败: release 为空")
 	}
-	if !isCanonicalStableTag(latest.TagName) {
-		return nil, panelUpdateFail(trigger, latest.TagName, "compare_version", "目标 Release 标签不是规范稳定版本，拒绝更新")
+	available, err := PanelUpdateAvailable(opts.CurrentVersion, latest.TagName)
+	if err != nil {
+		return nil, panelUpdateFail(trigger, latest.TagName, "compare_version", err.Error())
 	}
-	if !isCanonicalStableTag(opts.CurrentVersion) {
-		return nil, panelUpdateFail(trigger, latest.TagName, "compare_version", "当前版本无法验证为规范稳定版本，拒绝在线更新")
-	}
-	if CompareVersions(latest.TagName, opts.CurrentVersion) <= 0 {
+	if !available {
 		return nil, panelUpdateFail(trigger, latest.TagName, "compare_version", "已经是最新版本")
 	}
 
@@ -273,8 +269,12 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 		return nil, panelUpdateFail(trigger, latest.TagName, "disk_check", err.Error())
 	}
 	if opts.Config != nil {
-		releaseDB, err := lockPanelDatabase(opts.Config, syscall.LOCK_EX)
+		releaseDB, err := lockPanelUpdateDatabase(opts, syscall.LOCK_EX)
 		if err != nil {
+			if IsPanelUpdateBusy(err) {
+				setPanelUpdateFailed(err.Error())
+				return nil, err
+			}
 			return nil, panelUpdateFail(trigger, latest.TagName, "backup_database", err.Error())
 		}
 		defer releaseDB()
@@ -383,10 +383,47 @@ func ExecutePanelUpdate(opts PanelUpdateOptions) (*GithubRelease, error) {
 
 var (
 	errWaitingSignature                = errors.New("waiting_signature")
+	errPanelMaintenanceBusy            = errors.New("已有面板更新或维护操作正在执行，请稍后再试")
 	errAutoUpdateDeferred              = errors.New("automatic update deferred by current policy")
 	ErrPanelUpdateConfirmationRequired = errors.New("请刷新版本信息并确认要安装的版本")
 	ErrPanelUpdateTargetChanged        = errors.New("可用版本已变化，请核对新版本后再次确认")
 )
+
+func IsPanelUpdateBusy(err error) bool {
+	return errors.Is(err, errPanelMaintenanceBusy) || errors.Is(err, errPanelDatabaseBusy) || errors.Is(err, ErrPanelOperationsBusy) || errors.Is(err, ErrPanelOperationsClosed)
+}
+
+func lockPanelUpdateDatabase(opts PanelUpdateOptions, mode int) (func(), error) {
+	release, err := lockPanelDatabase(opts.Config, mode)
+	if err != nil {
+		return nil, err
+	}
+	// The worker cannot be committing a replacement while this lock is held.
+	// Inspect the persisted evidence directly, without trying to lock another fd.
+	if PendingPanelInstallRepairPath(opts.Config) != "" {
+		err = errors.New("上次安装修复尚未确认完成，请先核对安装日志和维护标记")
+	} else if pendingPanelDBRestorePath(opts.Config, ReadPanelDBRestoreStatus(opts.Config)) != "" {
+		err = errors.New("面板数据库恢复正在执行或等待人工处理，暂不能更新")
+	} else if opts.UseWatchdog {
+		err = checkNoPendingRollbackPlan(rollbackPlanPath(opts.Config))
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// PanelUpdateAvailable applies the installer's tag rules when presenting an update.
+func PanelUpdateAvailable(current, target string) (bool, error) {
+	if !isCanonicalStableTag(target) {
+		return false, errors.New("目标 Release 标签不是规范稳定版本，拒绝更新")
+	}
+	if !isCanonicalStableTag(current) {
+		return false, errors.New("当前版本无法验证为规范稳定版本，拒绝在线更新")
+	}
+	return CompareVersions(target, current) > 0, nil
+}
 
 func installApprovedPanelBinary(opts PanelUpdateOptions, target, candidatePath string, replace func(string) error) error {
 	if opts.Trigger == "auto" && !allowAutoUpdateRelease(readAutoUpdateSettings(), opts.CurrentVersion, target) {
@@ -1209,7 +1246,7 @@ func recordPanelUpdateStage(trigger, targetVersion, stage, status, message strin
 }
 
 func runPanelAutoUpdateCheck(currentVersion, configPath string, cfg *config.Config) {
-	if currentVersion == "" || currentVersion == "dev" {
+	if !isCanonicalStableTag(currentVersion) {
 		return
 	}
 	settings := readAutoUpdateSettings()
@@ -1261,11 +1298,10 @@ func runPanelAutoUpdateCheck(currentVersion, configPath string, cfg *config.Conf
 		Config:          cfg,
 		UseWatchdog:     true,
 	})
-	if errors.Is(err, ErrPanelOperationsBusy) || errors.Is(err, ErrPanelOperationsClosed) {
+	if IsPanelUpdateBusy(err) {
 		recordPanelUpdateStage("auto", latest.TagName, "busy", "skipped", err.Error())
 		// Work arrived during release lookup. Retry at the scheduler's next
 		// interval instead of consuming the once-a-day metadata check budget.
-		setSecuritySetting("panel_auto_update_last_check_at", "")
 		return
 	}
 	if err != nil && err != errWaitingSignature && err != errAutoUpdateDeferred {
