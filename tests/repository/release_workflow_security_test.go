@@ -234,8 +234,10 @@ func TestCIWorkflowUsesExactPinnedGoToolchain(t *testing.T) {
 	if strings.Contains(workflow, "go-version-file:") {
 		t.Fatal("CI workflow must not let setup-go ignore the go.mod toolchain directive")
 	}
-	if strings.Count(workflow, "go-version: '1.26.11'") != 1 {
-		t.Fatal("CI workflow must install exactly Go 1.26.11")
+	goSetups := strings.Count(workflow, "uses: actions/setup-go@")
+	if goSetups == 0 || strings.Count(workflow, "go-version:") != goSetups ||
+		strings.Count(workflow, "go-version: '1.26.11'") != goSetups {
+		t.Fatal("every CI Go setup must install exactly Go 1.26.11")
 	}
 	if !strings.Contains(workflow, "GOTOOLCHAIN: local") {
 		t.Fatal("CI workflow must forbid implicit toolchain downloads")

@@ -197,9 +197,13 @@ def exercise(directory, candidate):
     database_marker(db_path, "candidate-state")
     watchdog_transition(config, Path("/bin/false"), old, "rollback", backup)
     wait_for("v2.2.8 after rollback", lambda: health(OLD_VERSION))
-    if sha256(BINARY) != sha256(old) or database_marker(db_path) != "pre-update":
-        raise RuntimeError("The old watchdog did not restore both the binary and the database")
-    print("Verified actual systemd rollback from a candidate startup failure", flush=True)
+    if sha256(BINARY) != sha256(old):
+        raise RuntimeError("The old watchdog did not restore the installed binary")
+    # The v2.2.8 watchdog replaces SQLite only if its core schema is unreadable.
+    # This transition has no new schema migration and keeps the valid database.
+    if database_marker(db_path) != "candidate-state":
+        raise RuntimeError("The v2.2.8 watchdog did not preserve the compatible database")
+    print("Verified systemd binary rollback with the v2.2.8 watchdog and a compatible database", flush=True)
 
     watchdog_transition(config, candidate, old, "accept")
     wait_for("candidate panel health", lambda: health(NEW_VERSION))

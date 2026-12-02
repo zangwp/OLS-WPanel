@@ -198,11 +198,31 @@ jobs:
           set -euo pipefail
           CGO_ENABLED=0 go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/ols-wpanel-${{ matrix.arch }}" ./cmd/ols-wpanel
 
+  panel-lifecycle:
+    name: Panel upgrade and restore (systemd)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.11'
+          check-latest: false
+          cache: false
+
       - name: Exercise the v2.2.8 upgrade and database restore on systemd
-        if: matrix.arch == 'amd64' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         shell: bash
-        timeout-minutes: 8
         run: |
           set -euo pipefail
+          if ! command -v php >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends php-cli
+          fi
           CGO_ENABLED=0 go build -trimpath -ldflags="-X main.Version=v2.2.9" -o "$RUNNER_TEMP/ols-wpanel-lifecycle" ./cmd/ols-wpanel
           sudo --preserve-env=GITHUB_ACTIONS python3 tests/panel_lifecycle_smoke.py "$RUNNER_TEMP/ols-wpanel-lifecycle"
