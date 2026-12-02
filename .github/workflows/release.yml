@@ -774,6 +774,12 @@ jobs:
               '修复 WordPress 建站时的 LiteSpeed Cache 文件权限错误，在申请 SSL 前准备插件，并改进回滚提示及 IPv4/IPv6 地址诊断。使用 `o update` 升级。' \
               "$release_notes")
           fi
+          if [[ "$RELEASE_TAG" == 'v2.2.9' ]]; then
+            release_notes=$(printf '%s\n\n%s\n\n%s' \
+              'Improves panel upgrade, rollback and database restore, protects OpenLiteSpeed upload buffers from temporary-file cleanup, and tightens WordPress file publication and TLS certificate checks. Keep a panel database backup before upgrading from v2.2.8, then run `o update`.' \
+              '改进面板升级、回滚和数据库恢复，保护 OpenLiteSpeed 上传缓冲目录，并完善 WordPress 文件写入与 TLS 证书校验。从 v2.2.8 升级前请保留一份面板数据库备份，再运行 `o update`。' \
+              "$release_notes")
+          fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \
             --verify-tag \
             --title "$RELEASE_TAG" \

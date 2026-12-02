@@ -197,3 +197,12 @@ jobs:
         run: |
           set -euo pipefail
           CGO_ENABLED=0 go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/ols-wpanel-${{ matrix.arch }}" ./cmd/ols-wpanel
+
+      - name: Exercise the v2.2.8 upgrade and database restore on systemd
+        if: matrix.arch == 'amd64' && runner.environment == 'github-hosted'
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -ldflags="-X main.Version=v2.2.9" -o "$RUNNER_TEMP/ols-wpanel-lifecycle" ./cmd/ols-wpanel
+          sudo --preserve-env=GITHUB_ACTIONS python3 tests/panel_lifecycle_smoke.py "$RUNNER_TEMP/ols-wpanel-lifecycle"

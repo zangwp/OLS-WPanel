@@ -3,6 +3,15 @@
 Repository maintenance changes are recorded in Git. Documentation, comments and
 repository metadata updates do not require a new application version.
 
+## v2.2.9 — 2026-12-02
+
+- Use the configured SQLite database during installer repair and preserve its journal files and companion keys during recovery. Keep panel and background writes gated until upgrade or restore verification completes.
+- Track database restores across interrupted requests and restarts, and validate the private staged backup without an additional full scan at the HTTP entry point.
+- Protect OpenLiteSpeed upload buffers from temporary-file cleanup. Publish WordPress configuration and file-manager writes through private staging. Cross-site cut copies the selection and retains the source.
+- Validate replacement TLS certificates against the site domains and private key, and allow automatic renewal of expired certificates.
+
+Upgrade notes: keep a recent panel database backup before upgrading from v2.2.8. Run `o update` and sign in again when the panel confirms the new version is running.
+
 ## v2.2.8 — 2026-11-23
 
 - Allow the LiteSpeed Cache installer to set ownership in its private staging directory. Exercise the production command policy in the plugin installation test.
