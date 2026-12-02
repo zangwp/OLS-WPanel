@@ -244,7 +244,7 @@ func TestFileMutationLiveWriteHandlersRefuseFrozenSite(t *testing.T) {
 				contentType = mw.FormDataContentType()
 				fn = h.Upload
 			case "upload_complete":
-				s := uploadSession{Filename: "new.txt", SiteID: 1, Path: "/", TotalChunks: 1, CreatedAt: time.Now().Unix()}
+				s := uploadSession{Filename: "new.txt", SiteID: 1, Path: "/", FileSize: int64(len("new")), TotalChunks: 1, CreatedAt: time.Now().Unix()}
 				dir := uploadSessionDir("test-frozen")
 				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
