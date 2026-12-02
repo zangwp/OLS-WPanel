@@ -5,6 +5,8 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 
 const html = fs.readFileSync(path.join(__dirname, '../../web/templates/websites.html'), 'utf8');
+const shared = fs.readFileSync(path.join(__dirname, '../../web/templates/website_navigation.html'), 'utf8')
+    .match(/<script>([\s\S]*?)<\/script>/)[1];
 const source = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]).join('\n');
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
@@ -15,9 +17,9 @@ function setup() {
         currentLocale: () => 'en-US', showToast: (...args) => notices.push(args), confirmModal: async () => true,
         alertModal: async message => alerts.push(message),
         api: async (url, options) => { calls.push({url, options}); return {success:true, data:[]}; },
-        window: {innerWidth:800, innerHeight:600}, document: {activeElement:null},
+        URL, URLSearchParams, window: {innerWidth:800, innerHeight:600}, document: {activeElement:null},
     };
-    vm.createContext(context); vm.runInContext(source, context);
+    vm.createContext(context); vm.runInContext(shared + '\n' + source, context);
     const page = context.websiteList();
     page.$nextTick = callback => callback();
     return {page, context, calls, notices, alerts};
@@ -64,6 +66,26 @@ test('site search and status filters compose without extra requests or changing 
     assert.equal(calls.length, 0);
 });
 
+test('website filters and maintenance state survive reload and a detail round trip', () => {
+    const {page, context} = setup();
+    context.window.location = new URL('https://panel.example/panel/websites?lang=zh-CN&q=store&status=backup_maintenance');
+    context.window.history = {replaceState(_state, _title, url) { context.window.location = url; }};
+    page.readFilters();
+    assert.equal(page.query, 'store');
+    assert.equal(page.statusFilter, 'backup_maintenance');
+    assert.equal(context.websiteStatus('backup_maintenance').key, 'website.status_backup_maintenance');
+    assert.equal(context.websiteStatus('unrecognized-state').key, 'common.unknown');
+    assert.equal(page.siteLink('/panel/websites/1', 'site-ssl'), '/panel/websites/1?q=store&status=backup_maintenance#site-ssl');
+    assert.equal(context.websiteListReturnLink('/panel/websites'), '/panel/websites?q=store&status=backup_maintenance');
+    page.query = 'example.com';
+    page.statusFilter = 'all';
+    page.syncFilters();
+    assert.equal(context.window.location.search, '?lang=zh-CN&q=example.com');
+    page.readFilters();
+    assert.equal(page.query, 'example.com');
+    assert.equal(page.statusFilter, 'all');
+});
+
 test('malformed list refresh keeps the last known rows and exposes a retry error', async () => {
     const {page, context} = setup(); const site={id:1,domain:'example.test'};
     page.websites=[site]; page.loaded=true;
@@ -88,7 +110,11 @@ test('more menu stays inside viewport and keyboard navigation skips hidden or di
 
 test('pause owns the operation lock while confirming; cancellation sends no mutation', async () => {
     const {page, context, calls} = setup(); const site={id:1,status:'active',domain:'example.test'};
-    const confirmation=deferred(); let dialogs=0; context.confirmModal=()=>{dialogs++;return confirmation.promise;};
+    const trigger = {isConnected:true, focus(){}};
+    page.moreTrigger = trigger; page.moreSite = site;
+    const confirmation=deferred(); let dialogs=0; context.confirmModal=(_message, options)=>{
+        dialogs++; assert.equal(options.focusReturn, trigger); return confirmation.promise;
+    };
     const first=page.toggleStatus(site); await page.toggleStatus(site); await page.deleteSite(site); await page.fetchList();
     assert.equal(dialogs,1); assert.equal(page.siteBusy(site),true); assert.equal(calls.length,0);
     confirmation.resolve(false); await first;

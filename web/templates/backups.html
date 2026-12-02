@@ -12,14 +12,14 @@
         </div>
     </div>
 
-    <div x-cloak x-show="policyOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" @click.self="closePolicy()" @keydown.escape.window="closePolicy()">
-        <div class="card backup-policy-dialog w-full max-w-6xl max-h-[90vh] flex flex-col" role="dialog" aria-modal="true" aria-labelledby="backup-policy-title">
+    <dialog x-effect="syncPanelDialog($el, policyOpen)" @cancel.prevent="closePolicy()" @click.self="if (clickedDialogBackdrop($event)) closePolicy()" class="panel-form-dialog" style="--panel-form-width: 72rem;" aria-labelledby="backup-policy-title">
+        <div class="card backup-policy-dialog flex flex-col">
             <div class="flex items-start justify-between gap-4 mb-4">
                 <div>
                     <h3 id="backup-policy-title" class="text-lg font-semibold text-white">{{t .Lang "backups.batch_settings_title"}}</h3>
                     <p class="text-xs text-gray-400 mt-1">{{t .Lang "backups.batch_settings_help"}}</p>
                 </div>
-                <button @click="closePolicy()" :disabled="policySaving" class="text-gray-400 hover:text-white text-xl">&times;</button>
+                <button type="button" autofocus @click="closePolicy()" :disabled="policySaving" class="btn-secondary">{{t .Lang "dashboard.close"}}</button>
             </div>
             <div class="flex flex-wrap items-center gap-3 mb-4 text-sm">
                 <span>{{t .Lang "backups.remote_status"}}</span>
@@ -105,7 +105,7 @@
                 <button @click="savePolicy()" :disabled="policySaving || policyLoading" class="btn-primary" x-text="policySaving ? t('backups.saving') : t('common.save')"></button>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <div class="card mb-6">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
@@ -147,7 +147,7 @@
     <div x-show="loading" class="text-center text-gray-500 py-8">{{t .Lang "backups.loading"}}</div>
 
     <template x-for="site in sites" :key="site.site_id">
-        <details class="card mb-4 site-backup-card">
+        <details class="card mb-4 site-backup-card scroll-mt-4" :id="'site-backup-' + site.site_id" x-init="openLinkedBackup(site.site_id, $el)">
             <summary class="cursor-pointer flex items-center justify-between select-none hover:bg-gray-800/50 transition-colors">
                 <span class="flex items-center gap-3 min-w-0">
                     <svg class="chevron-icon w-4 h-4 text-gray-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -292,8 +292,8 @@
 </div>
 
 <style>
-    .backup-policy-dialog { min-width: 0; }
-    .backup-policy-scroll { min-width: 0; max-width: 100%; }
+    .backup-policy-dialog { min-width: 0; max-height: calc(100dvh - 34px); }
+    .backup-policy-scroll { min-width: 0; min-height: 6rem; max-width: 100%; }
     .backup-policy-table { min-width: 980px; table-layout: auto; }
     .backup-policy-table th { white-space: nowrap; }
     .backup-policy-table th:first-child,
@@ -370,6 +370,14 @@ function backupsOverview() {
         policySaving: false,
         policyRemoteEnabled: false,
         policySites: [],
+        openLinkedBackup(siteID, card) {
+            const anchor = '#site-backup-' + siteID;
+            if (window.location.hash !== anchor) return;
+            card.open = true;
+            this.$nextTick(() => {
+                if (this.alive && card.isConnected && window.location.hash === anchor) card.scrollIntoView({ block: 'start' });
+            });
+        },
         async fetchOverview() {
             const epoch = ++this.overviewEpoch;
             this.loading = true;

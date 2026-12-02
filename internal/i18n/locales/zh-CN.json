@@ -576,6 +576,13 @@
     "english": "英文"
   },
   "dashboard": {
+    "history_metric": "指标",
+    "chart_usage_axis": "使用率 (%)",
+    "chart_load_axis": "1 分钟负载",
+    "history_latest_sample": "最新采样",
+    "history_peak_sample": "区间峰值",
+    "history_showing_range": "显示范围 · {{range}}",
+    "history_no_samples": "这个时间范围内还没有监控采样。",
     "vps_management": "服务器信息",
     "update_available": "发现新版本 {{version}}",
     "system_updates": "{{count}} 个系统更新",
@@ -1082,6 +1089,12 @@
     "operation_blocked": "当前网站已开启 AI 开发访问，请先在网站详情中关闭授权后再执行此操作"
   },
   "software": {
+    "refresh_overview": "刷新软件信息",
+    "check_php_extensions": "检查 PHP 扩展",
+    "php_checked_at": "PHP 检查结果时间 · {{time}}",
+    "refresh_service_status": "刷新服务状态",
+    "service_checked_at": "上次成功读取 · {{time}}",
+    "php_probe_retry_hint": "请重新检查 PHP 扩展。如果仍无法确认，请查看扩展与 OPcache 详情。",
     "service_empty": "暂无可显示的服务。",
     "runtime_empty": "尚未检测到 PHP 运行时。",
     "previous_result": "以下为上次成功读取的数据，当前状态尚未确认。",
@@ -1575,6 +1588,14 @@
     "user_error_unauthorized": "AI 服务请求未授权"
   },
   "files": {
+    "current_path": "当前路径",
+    "search_scope": "搜索范围",
+    "select_upload_file": "选择要上传的文件",
+    "show_table_details": "显示文件详情列",
+    "directory_contents": "目录内容",
+    "select_listed_files": "选择当前页的文件",
+    "select_named_item": "选择 {{name}}",
+    "actions_for_item": "{{name}} 的更多操作",
     "directory_list_timeout": "目录读取超时，未返回不完整列表。请使用搜索缩小范围后重试，或通过 SSH 管理。",
     "directory_list_changed": "目录内容或权限已变化，无法读取完整列表。请刷新后重试。",
     "directory_list_too_large": "此目录条目过多，无法在网页中完整排序。请使用搜索缩小范围，或通过 SSH 管理。",
@@ -1924,6 +1945,9 @@
     "ip_schedule_off": "已关闭"
   },
   "firewall": {
+    "port_status_stale": "无法刷新。下方显示上一次检查的端口状态。",
+    "port_status_unavailable": "尚未取得端口与防火墙状态。",
+    "port_status_checked_at": "上次检查 · {{time}}",
     "type_xmlrpc_blocked": "XML-RPC 请求按策略拒绝",
     "type_wp_login_failed": "WordPress 登录失败",
     "type_sqli_blocked": "SQL 注入请求已拒绝",
@@ -2292,6 +2316,16 @@
     "adminer_enable_failed_with_reason": "Adminer 启用失败：{{error}}"
   },
   "website": {
+    "status_backup_maintenance": "备份维护中",
+    "view_backup_operation": "查看该站备份与恢复",
+    "ssl_preflight_review_title": "核对 SSL 申请条件",
+    "ssl_preflight_retry_dns": "返回检查 DNS",
+    "ssl_preflight_continue_create": "继续创建并申请 SSL",
+    "ssl_preflight_dns_matches": "DNS 已匹配本机",
+    "ssl_preflight_dns_unmatched": "核对公网 IP 或 CDN 回源",
+    "ssl_preflight_verify_ipv6": "核对 AAAA 记录和 IPv6 回源",
+    "ssl_preflight_missing_dns": "未读取到 A 或 AAAA 记录",
+    "ssl_preflight_http_help": "请确认公网可以访问 80/TCP 和 /.well-known/acme-challenge/。",
     "registry_intro": "集中管理网站、检查运行状态与日常维护。",
     "registry_site": "网站",
     "registry_connection": "连接与文件",
@@ -3002,6 +3036,15 @@
     "answer_update": "在面板设置查看更新任务详情，确认 APT 状态和核心服务健康后重试；不要在任务执行中刷新或重复启动。"
   },
   "settings": {
+    "auto_update_draft": "待保存 · {{state}}",
+    "auto_update_window_help": "使用服务器时区和 24 小时制，例如 03:00-05:00。",
+    "auto_update_not_saved": "修改未保存。{{error}}",
+    "auto_update_save_unconfirmed": "未能确认是否保存。{{error}}",
+    "auto_update_confirmed": "服务器已确认的自动更新状态 · {{state}}",
+    "update_list_filter": "筛选列表",
+    "install_all_updates": "安装全部 {{count}} 项更新",
+    "confirm_system_update_scope": "最近的检查发现 {{count}} 项可用更新。此操作会安装全部可用更新，列表筛选仅改变显示。开始后会重新读取软件源，可用更新可能随之变化。任务在后台运行，完成后会检查软件包状态和核心服务。",
+    "system_update_scope_changed": "可用更新列表已变更。请核对最新列表后重新确认。",
     "page_description": "集中管理面板账户、更新、WordPress 安装包、备份和操作记录。",
     "section_navigation": "设置分区导航",
     "section_general": "常规与账户",
@@ -3855,6 +3898,7 @@
     "invalid_threshold": "触发次数须为 1–10000 的整数，统计窗口须为 1–168 小时的整数。"
   },
   "wp_access": {
+    "open_password_login": "用密码登录",
     "title": "WordPress 后台访问",
     "subtitle": "普通登录使用网站密码；启用免密码登录后，可通过当前面板会话直接进入 WordPress 后台。",
     "login_address": "普通登录地址（需网站密码）",

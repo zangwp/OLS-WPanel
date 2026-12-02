@@ -184,35 +184,33 @@
     </div>
     </template>
 
-    <div x-show="dbPasswordModal" class="modal-overlay" x-cloak @click.self="dbPasswordModal = false">
-        <div class="modal-content max-w-md">
+    <dialog x-effect="syncPanelDialog($el, dbPasswordModal)" @cancel.prevent="if (!dbSubmitting) dbPasswordModal = false" @click.self="if (!dbSubmitting && clickedDialogBackdrop($event)) dbPasswordModal = false" class="panel-form-dialog" style="--panel-form-width: 28rem;" aria-labelledby="db-password-title">
+        <div class="modal-content">
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-semibold text-white">{{t .Lang "website.change_db_password"}}</h3>
-                <button @click="dbPasswordModal = false" class="text-gray-400 hover:text-white text-xl">&times;</button>
+                <h3 id="db-password-title" class="text-lg font-semibold text-white">{{t .Lang "website.change_db_password"}}</h3>
             </div>
             <p class="text-gray-400 text-sm mb-3">{{t .Lang "database.password_target"}} <span class="text-white font-mono" x-text="site?.db_name"></span> / <span class="text-white font-mono" x-text="site?.db_user"></span></p>
-            <label class="block text-sm text-gray-300 mb-1">{{t .Lang "website.new_password_label"}}</label>
-            <input type="text" x-model="newDBPassword" class="input-field w-full text-sm font-mono" :placeholder="t('website.new_password_placeholder')">
+            <label for="db-new-password" class="block text-sm text-gray-300 mb-1">{{t .Lang "website.new_password_label"}}</label>
+            <input id="db-new-password" type="text" x-model="newDBPassword" class="input-field w-full text-sm font-mono" :placeholder="t('website.new_password_placeholder')" autofocus>
             <p class="text-gray-500 text-xs mt-2 mb-4" x-text="site?.site_type === 'wordpress' ? t('database.wordpress_password_help') : t('database.php_password_help')"></p>
             <div class="flex justify-end gap-2">
-                <button @click="dbPasswordModal = false" class="btn-secondary">{{t .Lang "common.cancel"}}</button>
+                <button @click="dbPasswordModal = false" :disabled="dbSubmitting" class="btn-secondary">{{t .Lang "common.cancel"}}</button>
                 <button @click="changeDBPassword()" :disabled="dbSubmitting" class="btn-primary" x-text="dbAction === 'password' ? t('website.processing') : t('website.confirm_change')"></button>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div x-show="siteURLModal" class="modal-overlay" x-cloak @click.self="siteURLModal = false">
-        <div class="modal-content max-w-md">
+    <dialog x-effect="syncPanelDialog($el, siteURLModal)" @cancel.prevent="if (!siteURLSubmitting) siteURLModal = false" @click.self="if (!siteURLSubmitting && clickedDialogBackdrop($event)) siteURLModal = false" class="panel-form-dialog" style="--panel-form-width: 28rem;" aria-labelledby="db-site-url-title">
+        <div class="modal-content">
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-semibold text-white">{{t .Lang "website.change_site_urls"}}</h3>
-                <button @click="siteURLModal = false" class="text-gray-400 hover:text-white text-xl">&times;</button>
+                <h3 id="db-site-url-title" class="text-lg font-semibold text-white">{{t .Lang "website.change_site_urls"}}</h3>
             </div>
             <div class="space-y-3 mb-4">
                 <div><label class="label">{{t .Lang "website.current_siteurl"}}</label><div class="text-sm font-mono text-gray-400" x-text="currentSiteURL || t('website.reading')"></div></div>
                 <div><label class="label">{{t .Lang "website.current_home"}}</label><div class="text-sm font-mono text-gray-400" x-text="currentHomeURL || t('website.reading')"></div></div>
                 <hr class="border-gray-700">
-                <div><label class="label">{{t .Lang "website.new_siteurl"}}</label><input type="text" x-model="newSiteURL" class="input-field font-mono" placeholder="https://example.com"></div>
-                <div><label class="label">{{t .Lang "website.new_home"}}</label><input type="text" x-model="newHomeURL" class="input-field font-mono" placeholder="https://example.com"></div>
+                <div><label for="db-new-site-url" class="label">{{t .Lang "website.new_siteurl"}}</label><input id="db-new-site-url" type="text" x-model="newSiteURL" class="input-field font-mono" placeholder="https://example.com" autofocus></div>
+                <div><label for="db-new-home-url" class="label">{{t .Lang "website.new_home"}}</label><input id="db-new-home-url" type="text" x-model="newHomeURL" class="input-field font-mono" placeholder="https://example.com"></div>
                 <button @click="autoFillSiteURL()" type="button" class="btn-secondary text-xs">{{t .Lang "website.auto_fill_panel_domain"}}</button>
             </div>
             <div x-show="siteURLDomainCandidate()" class="mb-4 p-3 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
@@ -232,35 +230,35 @@
             <div x-show="siteURLDomainMismatch()" class="p-3 rounded text-xs mb-4 bg-yellow-950/40 border border-yellow-900 text-yellow-200">{{t .Lang "database.sync_panel_domain_mismatch"}}</div>
             <div class="p-3 rounded text-xs mb-4 bg-yellow-950/40 border border-yellow-900 text-yellow-200">{{t .Lang "database.site_url_warning"}}</div>
             <div class="flex justify-end gap-2">
-                <button @click="siteURLModal = false" class="btn-secondary">{{t .Lang "common.cancel"}}</button>
+                <button @click="siteURLModal = false" :disabled="siteURLSubmitting" class="btn-secondary">{{t .Lang "common.cancel"}}</button>
                 <button @click="updateSiteURLs()" :disabled="siteURLSubmitting" class="btn-primary" x-text="siteURLSubmitting ? t('website.processing_update') : t('website.confirm_update')"></button>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div x-show="adminModal" class="modal-overlay" x-cloak @click.self="adminModal = false">
-        <div class="modal-content max-w-lg">
+    <dialog x-effect="syncPanelDialog($el, adminModal)" @cancel.prevent="if (!adminSubmitting) adminModal = false" @click.self="if (!adminSubmitting && clickedDialogBackdrop($event)) adminModal = false" class="panel-form-dialog" style="--panel-form-width: 32rem;" aria-labelledby="db-wordpress-admin-title">
+        <div class="modal-content">
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-semibold text-white">{{t .Lang "website.change_wp_admin_title"}}</h3>
-                <button @click="adminModal = false" class="text-gray-400 hover:text-white text-xl">&times;</button>
+                <h3 id="db-wordpress-admin-title" class="text-lg font-semibold text-white">{{t .Lang "website.change_wp_admin_title"}}</h3>
+                <button type="button" @click="adminModal = false" :disabled="adminSubmitting" class="btn-secondary" autofocus>{{t .Lang "dashboard.close"}}</button>
             </div>
             <div x-show="adminLoading" class="text-center py-8 text-sm text-gray-400">{{t .Lang "website.wp_admin_loading"}}</div>
             <div x-show="!adminLoading && administrators.length === 0" class="p-3 rounded bg-yellow-950/40 border border-yellow-900 text-sm text-yellow-200">{{t .Lang "website.wp_admin_none"}}</div>
             <div x-show="!adminLoading && administrators.length > 0" class="space-y-3">
                 <div>
-                    <label class="label">{{t .Lang "website.wp_admin_account"}}</label>
-                    <select x-model.number="selectedAdminID" @change="selectAdministrator()" class="input-field w-full">
+                    <label for="db-admin-account" class="label">{{t .Lang "website.wp_admin_account"}}</label>
+                    <select id="db-admin-account" x-model.number="selectedAdminID" @change="selectAdministrator()" class="input-field w-full">
                         <template x-for="admin in administrators" :key="admin.id"><option :value="admin.id" x-text="admin.login + ' / ' + admin.email"></option></template>
                     </select>
                 </div>
-                <div><label class="label">{{t .Lang "website.wp_admin_login"}}</label><input type="text" x-model="adminForm.login" class="input-field w-full font-mono" maxlength="60"></div>
+                <div><label for="db-admin-login" class="label">{{t .Lang "website.wp_admin_login"}}</label><input id="db-admin-login" type="text" x-model="adminForm.login" class="input-field w-full font-mono" maxlength="60"></div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div><label class="label">{{t .Lang "website.wp_admin_password"}}</label><input type="text" x-model="adminForm.password" class="input-field w-full font-mono" autocomplete="new-password"></div>
-                    <div><label class="label">{{t .Lang "website.wp_admin_password_confirm"}}</label><input type="text" x-model="adminForm.passwordConfirm" class="input-field w-full font-mono" autocomplete="new-password"></div>
+                    <div><label for="db-admin-password" class="label">{{t .Lang "website.wp_admin_password"}}</label><input id="db-admin-password" type="text" x-model="adminForm.password" class="input-field w-full font-mono" autocomplete="new-password"></div>
+                    <div><label for="db-admin-password-confirm" class="label">{{t .Lang "website.wp_admin_password_confirm"}}</label><input id="db-admin-password-confirm" type="text" x-model="adminForm.passwordConfirm" class="input-field w-full font-mono" autocomplete="new-password"></div>
                 </div>
                 <button type="button" @click="generateAdminPassword()" class="btn-secondary text-xs">{{t .Lang "website.wp_admin_generate_password"}}</button>
-                <div><label class="label">{{t .Lang "website.wp_admin_email"}}</label><input type="email" x-model="adminForm.email" class="input-field w-full"></div>
-                <div><label class="label">{{t .Lang "website.wp_admin_display_name"}}</label><input type="text" x-model="adminForm.displayName" class="input-field w-full" maxlength="250"></div>
+                <div><label for="db-admin-email" class="label">{{t .Lang "website.wp_admin_email"}}</label><input id="db-admin-email" type="email" x-model="adminForm.email" class="input-field w-full"></div>
+                <div><label for="db-admin-display-name" class="label">{{t .Lang "website.wp_admin_display_name"}}</label><input id="db-admin-display-name" type="text" x-model="adminForm.displayName" class="input-field w-full" maxlength="250"></div>
                 <div class="space-y-2 pt-1 text-sm text-gray-300">
                     <label class="flex items-start gap-2 cursor-pointer"><input type="checkbox" x-model="adminForm.syncNicename" class="mt-1"><span>{{t .Lang "website.wp_admin_sync_nicename"}}</span></label>
                     <label class="flex items-start gap-2 cursor-pointer"><input type="checkbox" x-model="adminForm.syncAdminEmail" class="mt-1"><span>{{t .Lang "website.wp_admin_sync_site_email"}}</span></label>
@@ -268,12 +266,11 @@
                 </div>
                 <div class="p-3 rounded text-xs bg-yellow-950/40 border border-yellow-900 text-yellow-200">{{t .Lang "website.wp_admin_warning"}}</div>
                 <div class="flex justify-end gap-2 pt-1">
-                    <button @click="adminModal = false" class="btn-secondary">{{t .Lang "common.cancel"}}</button>
                     <button @click="updateAdministrator()" :disabled="adminSubmitting" class="btn-primary" x-text="adminSubmitting ? t('website.processing_update') : t('website.confirm_update')"></button>
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 </div>
 
 <style>

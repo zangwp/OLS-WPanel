@@ -60,3 +60,30 @@ test('cancelled or failed creation releases its busy guard for an explicit retry
     await page.submit();
     assert.equal(page.loading, false); assert.equal(page.error, ''); assert.equal(page.createdSiteID, 2);
 });
+
+test('SSL warnings show per-domain DNS results with an explicit continuation and preserve the form on cancel', async () => {
+    const {page, context, calls} = setup();
+    context.api = async (url, options) => {
+        calls.push({url, options});
+        return {success:true, data:{
+            warnings:['unmatched'],
+            domains:[
+                {domain:'example.com', addresses:['203.0.113.2'], matched:true},
+                {domain:'www.example.com', addresses:['2001:db8::2'], matched:false, has_ipv6:true},
+            ],
+        }};
+    };
+    context.confirmModal = async (message, options) => {
+        assert.match(message, /example\.com — website\.ssl_preflight_dns_matches/);
+        assert.match(message, /www\.example\.com — website\.ssl_preflight_dns_unmatched/);
+        assert.equal(options.confirmLabel, 'website.ssl_preflight_continue_create');
+        return false;
+    };
+    page.domain = 'example.com'; page.aliases = 'www.example.com'; page.sslEnabled = true;
+    page.dbPassword = 'test-only-secret';
+    await page.submit();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(Object.keys(calls[0].options.body), ['domain', 'aliases']);
+    assert.equal(page.domain, 'example.com');
+    assert.equal(page.loading, false);
+});

@@ -270,7 +270,12 @@ function showToast(message, type = 'info') {
     toast.setAttribute('aria-atomic', 'true');
     toast.style.cssText = 'position:fixed;bottom:32px;left:50%;transform:translateX(-50%);z-index:9998;padding:14px 20px;border:1px solid;border-radius:10px;box-shadow:var(--panel-shadow);font-size:14px;transition:opacity 0.3s;max-width:min(760px,calc(100vw - 32px));max-height:45vh;overflow:auto;white-space:pre-wrap;word-break:break-word;' + (colors[type] || colors.info);
     toast.textContent = message;
-    document.body.appendChild(toast);
+    const openDialogs = document.querySelectorAll?.('dialog[open]');
+    const activeDialog = document.activeElement?.closest?.('dialog[open]') || openDialogs?.[openDialogs.length - 1];
+    (activeDialog || document.body).appendChild(toast);
+    activeDialog?.addEventListener('close', () => {
+        if (toast.isConnected) document.body.appendChild(toast);
+    }, { once: true });
     setTimeout(() => {
         toast.style.opacity = '0';
         setTimeout(() => toast.remove(), 300);
@@ -279,7 +284,19 @@ function showToast(message, type = 'info') {
 
 let panelDialogSequence = 0;
 
-function showPanelDialog(message, needsConfirmation) {
+function clickedDialogBackdrop(event) {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom;
+}
+
+function syncPanelDialog(dialog, open) {
+    if (open === dialog.open) return;
+    if (open) dialog.showModal();
+    else dialog.close();
+}
+
+function showPanelDialog(message, needsConfirmation, options = {}) {
     return new Promise((resolve) => {
         const dialog = document.createElement('dialog');
         // Native modal dialogs make the background inert and contain keyboard
@@ -289,13 +306,22 @@ function showPanelDialog(message, needsConfirmation) {
             else { window.alert(message); resolve(false); }
             return;
         }
-        const previousFocus = document.activeElement;
+        const previousFocus = options.focusReturn || document.activeElement;
         const messageID = 'panel-dialog-message-' + (++panelDialogSequence);
         dialog.className = 'panel-dialog';
         dialog.setAttribute('aria-labelledby', messageID);
         dialog.setAttribute('aria-modal', 'true');
         const content = document.createElement('div');
         content.className = 'panel-dialog-content';
+        if (options.title) {
+            const title = document.createElement('h2');
+            title.className = 'panel-dialog-title';
+            title.id = messageID + '-title';
+            title.textContent = options.title;
+            dialog.setAttribute('aria-labelledby', title.id);
+            dialog.setAttribute('aria-describedby', messageID);
+            content.appendChild(title);
+        }
         const description = document.createElement('p');
         description.id = messageID;
         description.className = 'panel-dialog-message';
@@ -305,7 +331,7 @@ function showPanelDialog(message, needsConfirmation) {
         const cancel = document.createElement('button');
         cancel.type = 'button';
         cancel.className = 'btn-secondary';
-        cancel.textContent = t(needsConfirmation ? 'common.cancel' : 'dashboard.close');
+        cancel.textContent = options.cancelLabel || t(needsConfirmation ? 'common.cancel' : 'dashboard.close');
         actions.appendChild(cancel);
         content.appendChild(description);
         content.appendChild(actions);
@@ -325,8 +351,8 @@ function showPanelDialog(message, needsConfirmation) {
         if (needsConfirmation) {
             const confirm = document.createElement('button');
             confirm.type = 'button';
-            confirm.className = 'btn-danger';
-            confirm.textContent = t('common.confirm');
+            confirm.className = options.variant === 'primary' ? 'btn-primary' : 'btn-danger';
+            confirm.textContent = options.confirmLabel || t('common.confirm');
             confirm.addEventListener('click', () => finish(true));
             actions.appendChild(confirm);
         }
@@ -348,8 +374,8 @@ function showPanelDialog(message, needsConfirmation) {
     });
 }
 
-function confirmModal(message) {
-    return showPanelDialog(message, true);
+function confirmModal(message, options) {
+    return showPanelDialog(message, true, options);
 }
 
 function alertModal(message) {

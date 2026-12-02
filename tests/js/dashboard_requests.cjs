@@ -21,14 +21,22 @@ function fixture(timeZone = 'Asia/Shanghai', locale = 'en-US') {
         metricsSummary: { hidden: true, textContent: '' },
         metricsError: { hidden: true, textContent: '' },
         metricsTimezone: { hidden: true, textContent: '' },
+        metricsRangeStatus: { hidden: true, textContent: '' },
+        metricsFrame: { hidden: true },
+        metricsSampleSummary: { hidden: true },
+        metricsEmpty: { hidden: false, textContent: 'Loading' },
     };
+    for (let index = 0; index < 3; index++) {
+        elements['metricsLatest' + index] = { textContent: '' };
+        elements['metricsPeak' + index] = { textContent: '' };
+    }
     let chart, ready, nextInterval = 0, chartCount = 0;
     const context = {
         window: {
             addEventListener(event, callback) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(callback); },
             removeEventListener(event, callback) { listeners.get(event)?.delete(callback); },
         }, console, AbortController,
-        Intl: { DateTimeFormat: function(language, options) { return new Intl.DateTimeFormat(language || locale, { ...options, timeZone }); } },
+        Intl: { NumberFormat: Intl.NumberFormat, DateTimeFormat: function(language, options) { return new Intl.DateTimeFormat(language || locale, { ...options, timeZone }); } },
         t: (key, values) => key + (values ? JSON.stringify(values) : ''),
         currentLocale: () => locale,
         setInterval(callback, delay) { assert.equal(delay, 30000); const id = ++nextInterval; intervals.set(id, callback); return id; },
@@ -137,6 +145,37 @@ test('history polls the selected range every 30 seconds, skips overlap and hidde
     await f.reply(f.take('/dashboard/metrics?range=7d'), { success: false, message: 'history failed' });
     assert.deepEqual(f.chart.data.labels, ['updated week']);
     assert(f.elements.metricsError.textContent.includes('history failed'));
+});
+
+test('history separates its axes and keeps the displayed range and accessible sample values accurate', async () => {
+    const f = fixture();
+    f.ready();
+    const { scales } = f.chart.options;
+    assert.equal(scales.y.title.text, 'dashboard.chart_usage_axis');
+    assert.equal(scales.y.max, 100);
+    assert.equal(scales.load.title.text, 'dashboard.chart_load_axis');
+    assert.equal(f.chart.data.datasets[2].yAxisID, 'load');
+    await f.reply(f.take('/dashboard/metrics?range=24h'), {
+        success: true, data: { labels: ['first', 'latest'], cpu: [85.1, 25], memory: [12.5, 13], load: [3, 0] },
+    });
+    assert.equal(f.elements.metricsSampleSummary.hidden, false);
+    assert.equal(f.elements.metricsLatest0.textContent, '25%');
+    assert.equal(f.elements.metricsPeak0.textContent, '85.1%');
+    assert.equal(f.elements.metricsLatest2.textContent, '0');
+    assert.equal(f.elements.metricsPeak2.textContent, '3');
+    f.context.window.fetchMetrics('7d');
+    await f.fail(f.take('/dashboard/metrics?range=7d'), 'offline');
+    assert.match(f.elements.metricsRangeStatus.textContent, /dashboard\.hours_24/);
+    assert.equal(f.elements.metricsFrame.hidden, false);
+    assert.equal(f.elements.metricsLatest2.textContent, '0');
+    f.tick();
+    await f.reply(f.take('/dashboard/metrics?range=7d'), {
+        success: true, data: { labels: [], cpu: [], memory: [], load: [] },
+    });
+    assert.equal(f.elements.metricsFrame.hidden, true);
+    assert.equal(f.elements.metricsSampleSummary.hidden, true);
+    assert.equal(f.elements.metricsEmpty.textContent, 'dashboard.history_no_samples');
+    assert.equal(f.elements.metricsError.hidden, true);
 });
 
 test('history pagehide pauses and cancels; pageshow resumes once; component destruction prevents timers and late writes', async () => {

@@ -8,7 +8,7 @@
             <p class="text-sm text-gray-500 mb-4">{{t .Lang "website.wordpress_defaults_help"}}</p>
             <div class="mb-4">
                 <label for="create-site-domain" class="label">{{t .Lang "website.main_domain"}}</label>
-                <input id="create-site-domain" type="text" x-model="domain" class="input-field" placeholder="example.com" required>
+                <input id="create-site-domain" x-ref="domain" type="text" x-model="domain" class="input-field" placeholder="example.com" required>
                 <div class="mt-2 flex flex-wrap items-center gap-2">
                     <button type="button" @click="addWWWRedirect()" :disabled="!wwwAliasCandidate()" class="btn-secondary text-sm disabled:opacity-50 disabled:cursor-not-allowed">{{t .Lang "website.add_www_redirect"}}</button>
                     <span class="text-xs text-gray-500">{{t .Lang "website.add_www_redirect_help"}}</span>
@@ -57,7 +57,7 @@
                 </label>
             </div>
 
-            <div x-show="error" class="mb-4 p-3 bg-red-900/50 border border-red-700 rounded-lg text-red-300 text-sm"
+            <div x-show="error" role="alert" class="mb-4 p-3 bg-red-900/50 border border-red-700 rounded-lg text-red-300 text-sm whitespace-pre-line break-words"
                  x-text="error"></div>
             <div x-show="success" class="mb-4 p-3 bg-green-900/50 border border-green-700 rounded-lg text-green-300 text-sm"
                  x-text="success"></div>
@@ -124,17 +124,31 @@ function createWebsite() {
             if (this.aliasRedirectMode === 'serve') return t('website.alias_preview_same_site');
             return 'http://' + alias + '/article?id=1 → ' + (this.sslEnabled ? 'https://' : 'http://') + this.domain.trim() + '/article?id=1';
         },
+        sslPreflightRows(domains) {
+            return (domains || []).map(({ domain, addresses, matched, has_ipv6, matched_ipv6 }) => {
+                const key = !addresses?.length ? 'missing_dns' : !matched ? 'dns_unmatched' : has_ipv6 && !matched_ipv6 ? 'verify_ipv6' : 'dns_matches';
+                const resolved = addresses?.length ? '\n' + addresses.join(', ') : '';
+                return domain + ' — ' + t('website.ssl_preflight_' + key) + resolved;
+            });
+        },
         async confirmSSLPreflight(body) {
             if (!body.ssl_enabled) return true;
-            const resp = await api('/websites/ssl-preflight', { method: 'POST', body });
+            const resp = await api('/websites/ssl-preflight', { method: 'POST', body: { domain: body.domain, aliases: body.aliases } });
+            if (!resp.success) throw new Error(resp.message || t('common.operation_failed'));
             const warnings = (resp.data && resp.data.warnings) || [];
             const hardWarnings = (resp.data && resp.data.hard_warnings) || [];
+            const rows = Array.isArray(resp.data?.domains) ? this.sslPreflightRows(resp.data.domains) : [];
             if (hardWarnings.length > 0) {
                 this.error = t('website.ssl_precheck_failed', { warnings: hardWarnings.join('\n\n') });
                 return false;
             }
             if (warnings.length === 0) return true;
-            return await confirmModal(t('website.ssl_precheck_warning', { warnings: warnings.join('\n\n') }));
+            return confirmModal((rows.length ? rows : warnings).join('\n\n') + '\n\n' + t('website.ssl_preflight_http_help'), {
+                title: t('website.ssl_preflight_review_title'),
+                cancelLabel: t('website.ssl_preflight_retry_dns'),
+                confirmLabel: t('website.ssl_preflight_continue_create'),
+                variant: 'primary',
+            });
         },
         async submit() {
             if (this.loading) return;
@@ -143,6 +157,7 @@ function createWebsite() {
             this.success = '';
             this.sslWarning = '';
             this.createdSiteID = null;
+            let reviewDNS = false;
             try {
                 const aliasesList = this.aliases.split('\n').map(s => s.trim()).filter(Boolean);
                 const body = {
@@ -155,7 +170,10 @@ function createWebsite() {
                     site_type: 'wordpress',
                     php_version: this.phpVersion
                 };
-                if (!await this.confirmSSLPreflight(body)) return;
+                if (!await this.confirmSSLPreflight(body)) {
+                    reviewDNS = true;
+                    return;
+                }
                 const resp = await api('/websites', { method: 'POST', body });
                 if (resp.success) {
                     const sslWarning = resp.data && resp.data.ssl_warning;
@@ -176,6 +194,7 @@ function createWebsite() {
                 this.error = e.message;
             } finally {
                 this.loading = false;
+                if (reviewDNS && this.$refs?.domain) this.$nextTick(() => this.$refs.domain.focus({ preventScroll: true }));
             }
         }
     }

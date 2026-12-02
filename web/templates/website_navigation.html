@@ -4,3 +4,45 @@
     <a href="/{{.RandomSuffix}}/wordpress-overview" class="{{if eq .Active "wordpress_overview"}}selected{{end}}">{{t .Lang "website.maintenance_tab"}}</a>
 </nav>
 {{end}}
+{{define "website_registry_script"}}
+<script>
+function websiteStatus(status) {
+    switch (status) {
+    case 'active': return { key: 'website.status_running', badge: 'badge-success' };
+    case 'paused': return { key: 'website.status_paused', badge: 'badge-warning' };
+    case 'backup_maintenance': return { key: 'website.status_backup_maintenance', badge: 'badge-warning' };
+    case 'migrated': return { key: 'website.status_migrated', badge: 'badge-info' };
+    case 'creating': return { key: 'website.registry_status_creating', badge: 'badge-info' };
+    case 'deleting': return { key: 'website.status_deleting', badge: 'badge-warning' };
+    case 'error': return { key: 'website.registry_status_error', badge: 'badge-danger' };
+    default: return { key: 'common.unknown', badge: 'badge-info' };
+    }
+}
+
+function websiteRegistryFilters() {
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('status');
+    return {
+        query: params.get('q') || '',
+        statusFilter: websiteStatus(status).key === 'common.unknown' ? 'all' : status,
+    };
+}
+
+function websiteRegistryFilterParams(query, status) {
+    const params = new URLSearchParams();
+    if (query.trim()) params.set('q', query.trim());
+    if (websiteStatus(status).key !== 'common.unknown') params.set('status', status);
+    return params;
+}
+
+function websiteRegistryLink(path, params, anchor = '') {
+    const query = params.toString();
+    return path + (query ? '?' + query : '') + (anchor ? '#' + anchor : '');
+}
+
+function websiteListReturnLink(path) {
+    const { query, statusFilter } = websiteRegistryFilters();
+    return websiteRegistryLink(path, websiteRegistryFilterParams(query, statusFilter));
+}
+</script>
+{{end}}

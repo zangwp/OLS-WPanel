@@ -10,12 +10,13 @@
             </h1>
             <p class="text-sm text-gray-500 mt-1">{{t .Lang "website.detail_subtitle"}}</p>
             <div x-show="site" class="flex flex-wrap items-center gap-2 mt-2">
-                <span :class="site?.status === 'active' ? 'badge-success' : 'badge-warning'" x-text="site?.status === 'active' ? t('website.status_running') : (site?.status === 'migrated' ? t('website.status_migrated') : (site?.status === 'deleting' ? t('website.status_deleting') : t('website.status_paused')))"></span>
+                <span :class="websiteStatus(site?.status).badge" x-text="t(websiteStatus(site?.status).key)"></span>
                 <span class="badge-info" :class="{ 'website-type-wordpress': site?.site_type === 'wordpress' }" x-text="site?.site_type === 'php' ? t('website.generic_php_site') : 'WordPress'"></span>
                 <span :class="site?.ssl_enabled ? 'badge-success' : 'badge-warning'" x-text="site?.ssl_enabled ? t('website.ssl_enabled') : t('website.ssl_not_enabled')"></span>
             </div>
+            <a x-show="site?.status === 'backup_maintenance'" x-cloak :href="'/{{.RandomSuffix}}/backups#site-backup-' + site?.id" class="website-backup-link">{{t .Lang "website.view_backup_operation"}}</a>
         </div>
-        <a href="/{{.RandomSuffix}}/websites" class="btn-secondary">{{t .Lang "website.back_to_list"}}</a>
+        <a href="/{{.RandomSuffix}}/websites" :href="websiteListReturnLink('/{{.RandomSuffix}}/websites')" class="btn-secondary">{{t .Lang "website.back_to_list"}}</a>
     </div>
 
     <div x-show="loading" class="text-center py-8">
@@ -62,7 +63,7 @@
                 <div>
                     <dt class="text-sm text-gray-400">{{t .Lang "website.status"}}</dt>
                     <dd class="flex flex-wrap items-center gap-2">
-                        <span :class="site.status === 'active' ? 'badge-success' : 'badge-warning'" x-text="site.status === 'active' ? t('website.status_running') : (site.status === 'migrated' ? t('website.status_migrated') : (site.status === 'deleting' ? t('website.status_deleting') : t('website.status_paused')))"></span>
+                        <span :class="websiteStatus(site.status).badge" x-text="t(websiteStatus(site.status).key)"></span>
                         <span x-show="aiAccess.status !== 'disabled'" class="text-xs px-2 py-1 rounded bg-purple-900/60 text-purple-200">{{t .Lang "ai_development.active_badge"}}</span>
                         <button x-show="site.status === 'migrated'" @click="restoreMigrated()" class="text-sm text-blue-400 hover:text-blue-300" x-text="t('website.restore_migrated_detail')"></button>
                     </dd>
@@ -773,6 +774,7 @@
 {{template "wordpress_access_script" .}}
 {{template "site_security_summary_script" .}}
 {{template "site_cloudflare_security_script" .}}
+{{template "website_registry_script" .}}
 <script>
 function websiteDetail() {
     return {
@@ -1159,6 +1161,7 @@ function websiteDetail() {
             const tab = {
                 overview: 'overview',
                 'site-overview': 'overview',
+                'site-ssl': 'overview',
                 'cache-performance': 'cache',
                 'site-performance': 'cache',
                 'site-security': 'security',
@@ -1177,9 +1180,10 @@ function websiteDetail() {
         },
         scrollDetailAnchor() {
             const anchor = (window.location.hash || '').replace(/^#/, '');
-            if (!this.site || this.detailDestroyed || !['site-monitoring', 'site-wp-anomaly', 'site-cloudflare-security','site-protection','site-file-editing-control'].includes(anchor)) return;
+            const isOverviewAnchor = anchor === 'site-ssl';
+            if (!this.site || this.detailDestroyed || (!isOverviewAnchor && !['site-security', 'site-monitoring', 'site-wp-anomaly', 'site-cloudflare-security', 'site-protection', 'site-file-editing-control'].includes(anchor))) return;
             this.$nextTick(() => {
-                if (this.detailDestroyed || this.detailTab !== 'security' || window.location.hash !== '#' + anchor) return;
+                if (this.detailDestroyed || this.detailTab !== (isOverviewAnchor ? 'overview' : 'security') || window.location.hash !== '#' + anchor) return;
                 const target = document.getElementById(anchor), main = document.getElementById('panel-main');
                 if (!target || !main) return;
                 const margin = parseFloat(window.getComputedStyle(target).scrollMarginTop) || 0;

@@ -1,24 +1,35 @@
 {{define "firewall_ports"}}
 <div class="access-workspace" x-data="firewallManager('ports')" @ssh-port-observed.window="invalidateAccessPreview(); portStatus.access_available = false; fetchPortStatus()" @ssh-port-changed.window="invalidateAccessPreview(); portStatus.access_available = false; fetchPortStatus({ resetDraft: true })">
     <div x-show="activeTab === 'ports'" x-cloak class="space-y-6 mb-6">
-        <div class="access-overview">
+        <div class="flex flex-wrap items-center justify-between gap-3 text-sm">
+            <div role="status" aria-live="polite" aria-atomic="true" class="space-y-1">
+                <p x-show="portsLoading" class="text-gray-500">{{t .Lang "common.loading"}}</p>
+                <p x-show="portsError" class="text-yellow-500" x-text="t(portsLoaded ? 'firewall.port_status_stale' : 'firewall.port_status_unavailable')"></p>
+                <p x-show="portsError && portsError !== t('firewall.port_status_unavailable')" class="text-xs text-gray-500" x-text="portsError"></p>
+                <p x-show="portsCheckedAt" class="text-xs text-gray-500" x-text="t('firewall.port_status_checked_at', {time: formatFirewallTime(portsCheckedAt)})"></p>
+            </div>
+            <button type="button" x-show="portsError && !accessRecoveryLocked()" @click="retryPortStatus()" :disabled="portsLoading || portSubmitting || accessBusy" class="btn-secondary text-xs">{{t .Lang "common.retry"}}</button>
+        </div>
+        <div x-show="portsLoaded" class="access-overview">
             <div class="access-overview-item"><p class="text-xs text-gray-500">{{t .Lang "firewall.firewall_backend"}}</p><p class="text-lg text-white mt-1" x-text="firewallBackendLabel()"></p></div>
             <div class="access-overview-item">
                 <p class="text-xs text-gray-500">{{t .Lang "firewall.input_policy"}}</p>
-                <p class="text-lg mt-1" :class="(portStatus.access_enabled || portStatus.input_policy === 'drop') ? 'text-green-400' : 'text-yellow-400'" x-text="firewallPolicyLabel()"></p>
+                <p class="text-lg mt-1" :class="portsError ? 'text-gray-500' : (portStatus.access_enabled || portStatus.input_policy === 'drop') ? 'text-green-400' : 'text-yellow-400'" x-text="firewallPolicyLabel()"></p>
                 <p class="text-xs text-gray-500 mt-1" x-text="t('firewall.core_ports_summary', { ssh: portStatus.ssh_port || '--', panel: portStatus.panel_port || '--' })"></p>
             </div>
             <div class="access-overview-item"><p class="text-xs text-gray-500">{{t .Lang "firewall.managed_rule_count"}}</p><p class="text-lg text-white mt-1" x-text="(portStatus.managed_rule_count || 0) + (portStatus.access_rules || []).length"></p><p class="text-xs text-gray-500 mt-1">{{t .Lang "firewall.managed_rule_count_help"}}</p></div>
-            <div class="access-overview-item"><p class="text-xs text-gray-500">{{t .Lang "firewall.firewall_anomalies"}}</p><p class="text-lg mt-1" :class="(portStatus.anomaly_count || 0) > 0 ? 'text-yellow-400' : 'text-green-400'" x-text="portStatus.anomaly_count || 0"></p><p class="text-xs text-gray-500 mt-1">{{t .Lang "firewall.firewall_anomalies_help"}}</p></div>
+            <div class="access-overview-item"><p class="text-xs text-gray-500">{{t .Lang "firewall.firewall_anomalies"}}</p><p class="text-lg mt-1" :class="portsError || !Number.isInteger(portStatus.anomaly_count) ? 'text-gray-500' : portStatus.anomaly_count > 0 ? 'text-yellow-400' : 'text-green-400'" x-text="portStatus.anomaly_count ?? '—'"></p><p class="text-xs text-gray-500 mt-1">{{t .Lang "firewall.firewall_anomalies_help"}}</p></div>
         </div>
 
-        <div x-show="portStatus.warning" class="rounded border border-yellow-500/40 bg-yellow-500/10 p-4 text-sm text-yellow-200" x-text="portStatus.warning"></div>
-        <nav class="access-view-nav" aria-label="{{t .Lang "firewall.access_views"}}">
+        <div x-show="portsLoaded && portStatus.warning" class="rounded border border-yellow-500/40 bg-yellow-500/10 p-4 text-sm text-yellow-200" x-text="portStatus.warning"></div>
+        <nav x-show="portsLoaded" class="access-view-nav" aria-label="{{t .Lang "firewall.access_views"}}">
             <button type="button" @click="portView = 'policy'" :aria-pressed="portView === 'policy'" :class="{ selected: portView === 'policy' }">{{t .Lang "firewall.access_title"}}</button>
             <button type="button" @click="portView = 'listeners'" :disabled="accessBusy || accessRecoveryLocked()" :aria-pressed="portView === 'listeners'" :class="{ selected: portView === 'listeners' }">{{t .Lang "firewall.listener_view"}} <span x-text="portStatus.listener_count || 0"></span></button>
         </nav>
         <div x-show="portView === 'policy'" class="access-view-panel">
-            {{template "firewall_access" .}}
+            <fieldset x-show="portsLoaded || accessRecoveryLocked()" :disabled="!!portsError && !accessRecoveryLocked()" class="border-0 p-0 m-0 min-w-0">
+                {{template "firewall_access" .}}
+            </fieldset>
             {{template "ssh_port" .}}
         </div>
 
@@ -42,7 +53,7 @@
                                         <td class="table-cell text-xs whitespace-nowrap" x-text="rule.expires_at ? formatFirewallTime(rule.expires_at) : t('firewall.permanent')"></td>
                                         <td class="table-cell font-mono text-xs" x-text="rule.hit_packets == null ? '--' : rule.hit_packets"></td>
                                         <td class="table-cell"><span :class="rule.applied ? 'badge-success' : 'badge-warning'" x-text="rule.applied ? t('firewall.applied') : t('firewall.pending_reconcile')"></span></td>
-                                        <td class="table-cell"><button @click="deletePortRule(rule)" :disabled="portSubmitting || portStatus.access_enabled || accessBusy || accessRecoveryLocked()" class="btn-danger text-xs py-1 px-2">{{t .Lang "firewall.remove_legacy_rule"}}</button></td>
+                                        <td class="table-cell"><button @click="deletePortRule(rule)" :disabled="portSubmitting || portsLoading || !!portsError || portStatus.access_enabled || accessBusy || accessRecoveryLocked()" class="btn-danger text-xs py-1 px-2">{{t .Lang "firewall.remove_legacy_rule"}}</button></td>
                                     </tr>
                                 </template>
                             </tbody>
@@ -51,7 +62,7 @@
                 </div>
             </div>
         </details>
-        <section x-show="portView === 'listeners'" x-cloak class="card access-listener-panel">
+        <section x-show="portsLoaded && portView === 'listeners'" x-cloak class="card access-listener-panel">
             <header class="access-panel-heading"><div><h3>{{t .Lang "firewall.listener_view"}}</h3><p x-text="t('firewall.listening_ports_summary', { total: portStatus.listener_count || 0, network: portStatus.network_listener_count || 0, local: portStatus.local_listener_count || 0 })"></p></div><button type="button" @click="refreshAccess()" :disabled="portSubmitting || portsLoading || accessBusy || accessRecoveryLocked()" class="btn-secondary">{{t .Lang "firewall.refresh"}}</button></header>
             <div class="access-listener-grid">
                 <template x-for="listener in (portStatus.listeners || [])" :key="listener.protocol + ':' + listener.port + ':' + listener.address">

@@ -119,8 +119,7 @@
 .websites-heading-actions { display: flex; gap: 10px; align-items: center; }
 .website-list-error { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; margin-bottom: 16px; color: var(--panel-danger); background: var(--panel-danger-soft); border: 1px solid var(--panel-border); border-radius: 10px; font-size: 13px; }
 .website-domain-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--panel-muted); font-size: 12px; margin-top: 8px; }
-.website-running-state { display: inline-flex; align-items: center; gap: 6px; color: var(--panel-success); font-size: 12px; }
-.website-running-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.website-backup-link { display: inline-block; margin-top: 8px; color: var(--panel-accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 .website-detail-lines { display: grid; grid-template-columns: minmax(0, max-content) minmax(min-content, 1fr); gap: 9px 6px; }
 .website-detail-line { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: start; max-width: 100%; color: var(--panel-text); font-size: 13px; line-height: 1.5; white-space: normal; }
 .website-detail-line > span { min-width: 0; }
@@ -137,6 +136,7 @@
 .website-detail-attention { color: var(--panel-warning); }
 .website-expired-note { font-size: 12px; color: var(--panel-danger); }
 .website-more-trigger { display: inline-flex; gap: 6px; align-items: center; justify-content: center; }
+.website-more-trigger[aria-disabled="true"] { cursor: not-allowed; opacity: .55; }
 .website-more-trigger svg { display: block; width: 14px; height: 14px; flex-shrink: 0; }
 .website-more-menu { position: fixed; z-index: 80; padding: 7px; background: var(--panel-surface); color: var(--panel-text); border: 1px solid var(--panel-border); border-radius: 10px; box-shadow: 0 10px 35px rgb(17 36 58 / 18%); max-height: calc(100dvh - 24px); overflow-y: auto; }
 .website-more-domain { margin: 0 0 5px; padding: 8px 10px 11px; font-size: 12px; color: var(--panel-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-bottom: 1px solid var(--panel-border); }
@@ -185,15 +185,26 @@
     .website-actions { flex-wrap: wrap; }
 }
 @container website-registry (max-width: 480px) {
-    .website-list-toolbar { gap: 10px; }
+    .website-list-toolbar { padding: 14px 16px; gap: 8px 12px; }
     .website-list-search { min-width: 100%; }
-    .website-list-filter { width: 100%; }
-    .website-list-count { font-size: 12px; }
-    .websites-table .website-row { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 22px 18px; }
-    .websites-table .website-col-domain { grid-column: auto; }
-    .website-domain-link { font-size: 16px; }
-    .websites-table .website-col-actions { padding-top: 16px; border-top: 1px solid var(--panel-border); }
-    .websites-table .website-actions :is(a, button) { min-height: 40px; }
+    .website-list-filter { flex: 1 1 130px; min-width: 0; }
+    .website-list-count { width: auto; margin-left: auto; }
+    .websites-table .website-row { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 16px; }
+    .website-identity { gap: 10px; }
+    .website-identity-icon { width: 36px; height: 36px; border-radius: 8px; }
+    .website-identity-icon svg { width: 20px; height: 20px; }
+    .website-domain-meta { margin-top: 5px; gap: 6px; }
+    .websites-table .website-col-monitoring,
+    .websites-table .website-col-connection:not(.website-connection-attention),
+    .websites-table .website-col-expiry:not(.website-expiry-attention),
+    .websites-table .website-file-lock,
+    .websites-table .website-date-created,
+    .websites-table .website-row .table-cell[data-label]::before { display: none; }
+    .websites-table .website-connection-attention .website-detail-lines { display: block; }
+    .websites-table .website-connection-attention .website-detail-attention { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .websites-table .website-expiry-attention .website-date-summary { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+    .website-actions { justify-content: flex-start; }
+    .websites-table .website-actions :is(a, button) { min-height: 44px; padding-inline: 10px; }
 }
 
 @media (max-width: 1199px) {

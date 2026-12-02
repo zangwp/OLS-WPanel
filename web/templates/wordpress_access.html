@@ -11,6 +11,7 @@
         <div class="wp-access-actions mt-4">
             <button x-show="!canSetupAuthorization()" type="button" class="btn-primary" :disabled="!canAuthorize() || busy || loading" @click="toggleAuthorization()" :aria-expanded="(status.administrators || []).length > 1 ? loginOpen : null" aria-controls="wp-access-login-form" aria-describedby="wp-access-availability" x-text="busyAction === 'login' ? t('wp_access.authorizing') : t('wp_access.one_click')"></button>
             <button x-show="canSetupAuthorization()" type="button" class="btn-primary" :disabled="busy || loading" @click="openAuthorizationSettings()" :aria-expanded="settingsOpen" aria-controls="wp-access-settings" aria-describedby="wp-access-availability">{{t .Lang "wp_access.setup_authorization"}}</button>
+            <a x-show="safeAddress(status.login_url)" :href="safeAddress(status.login_url)" target="_blank" rel="noopener noreferrer" class="btn-secondary">{{t .Lang "wp_access.open_password_login"}}</a>
             <p id="wp-access-availability" x-show="!canAuthorize()" class="text-sm text-gray-500" x-text="reasonText()"></p>
         </div>
         <p x-show="canAuthorize()" class="text-xs text-gray-500 mt-3">{{t .Lang "wp_access.ticket_notice"}}</p>
@@ -169,12 +170,20 @@ function wordpressPanelAccess() {
             this.loginPopup = popup;
             this.busy = true; this.busyAction = 'login'; this.error = '';
             try {
+                const popupDocument = popup.document;
+                const progressText = t('wp_access.authorizing');
+                popupDocument.title = progressText;
+                const progress = popupDocument.createElement('p');
+                progress.textContent = progressText;
+                progress.setAttribute('role', 'status');
+                progress.style.cssText = 'margin: 48px auto; padding: 0 24px; max-width: 620px; font: 16px/1.6 system-ui, sans-serif; color: #172a41';
+                popupDocument.body.append(progress);
                 const requestedAt = performance.now();
                 const response = await api('/websites/' + siteID + '/wp-panel-access/login', {method:'POST',body:{administrator_id:Number(this.administratorID),confirm:true},silent:true,timeout:30000});
                 if (!current()) throw new Error('authorization_cancelled');
                 if (!response.success) throw this.ticketError('ticket_response');
                 const ticket = response.data, action = this.ticketAction(ticket, performance.now() - requestedAt);
-                const popupDocument = popup.document, referrer = popupDocument.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer'; popupDocument.head.append(referrer);
+                const referrer = popupDocument.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer'; popupDocument.head.append(referrer);
                 const form = popupDocument.createElement('form'); form.method = 'POST'; form.action = action; form.target = '_self'; form.style.display = 'none'; form.rel = 'noopener noreferrer';
                 for (const [name,value] of Object.entries({ols_wpanel_access_token:ticket.token,ols_wpanel_access_generation:ticket.generation})) { const field = popupDocument.createElement('input'); field.type = 'hidden'; field.name = name; field.value = value; form.append(field); }
                 popupDocument.body.append(form);

@@ -7,8 +7,13 @@ const html=fs.readFileSync(path.join(__dirname,'../../web/templates/wordpress_ac
 const source=html.match(/<script>([\s\S]*?)<\/script>/)[1];
 // Isolate the template component with mocked API, popup and DOM boundaries.
 function setup() {
-    const calls=[],forms=[],fields=[],watchers=new Map(),popup={opener:{},closed:false,close(){this.closed=true;}};
-    const context={URL,Date,performance:{now:()=>0},AbortController,crypto:require('node:crypto').webcrypto,t:key=>key,showToast(){},confirmModal:async()=>true,navigator:{clipboard:{async writeText(){}}},window:{open:()=>popup},document:{body:{append:form=>forms.push(form)},createElement:type=>type==='form'?{style:{},append:field=>fields.push(field),submit(){this.submitted=true;},remove(){this.removed=true;}}:{}}};
+    const calls=[],forms=[],fields=[],progress=[],watchers=new Map(),popup={opener:{},closed:false,close(){this.closed=true;}};
+    const context={URL,Date,performance:{now:()=>0},AbortController,crypto:require('node:crypto').webcrypto,t:key=>key,showToast(){},confirmModal:async()=>true,navigator:{clipboard:{async writeText(){}}},window:{open:()=>popup},document:{
+        body:{append:element => (element.tag === 'form' ? forms : progress).push(element)},
+        createElement:type => type === 'form'
+            ? {tag:type, style:{}, append:field=>fields.push(field), submit(){this.submitted=true;}, remove(){this.removed=true;}}
+            : {tag:type, style:{}, setAttribute(key, value){this[key]=value;}},
+    }};
     popup.document=context.document;popup.document.head={append(){}};
     context.api=async(url,options)=>{calls.push({url,options});return {success:true,data:{}};};
     vm.createContext(context);vm.runInContext(source,context);
@@ -16,7 +21,7 @@ function setup() {
     component.detailTab='overview';component.$watch=(key,callback)=>{assert(!watchers.has(key),'duplicate watcher');watchers.set(key,callback);};
     component.status={installed:true,sso_enabled:true,sso_available:true,administrators:[{id:7}],installation_path:'/'};
     component.administratorID='7';
-    return {component,context,calls,forms,fields,popup,watchers};
+    return {component,context,calls,forms,fields,progress,popup,watchers};
 }
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const settle=async()=>{for(let i=0;i<3;i++)await new Promise(resolve=>setImmediate(resolve));};
@@ -28,9 +33,10 @@ test('login links reject cross-origin schemes, credentials and fragments',()=>{
     for(const value of ['javascript:alert(1)','https://other.example/','http://site.example/','https://admin@site.example/','https://site.example/#token','https://site.example.evil/','https://site.example/'+'x'.repeat(2048),null]) assert.equal(component.safeAddress(value),'');
 });
 test('successful authorization uses the panel session and submits a ticket only in a removed POST form',async()=>{
-    const {component,context,calls,forms,fields,popup}=setup();
+    const {component,context,calls,forms,fields,progress,popup}=setup();
     context.api=async(url,options)=>{calls.push({url,options});return {success:true,data:validTicket()};};
     await component.login();
+    assert.equal(progress[0].role, 'status'); assert.equal(progress[0].textContent, 'wp_access.authorizing');
     assert.equal(calls.length,1);assert.equal(calls[0].options.method,'POST');assert.equal(Object.hasOwn(calls[0].options,'allowAuthFailure'),false);
     assert.deepEqual({...calls[0].options.body},{administrator_id:7,confirm:true});
     assert.equal(forms[0].method,'POST');assert.equal(forms[0].action,'https://site.example/index.php');assert.equal(forms[0].target,'_self');assert(forms[0].submitted);assert(forms[0].removed);

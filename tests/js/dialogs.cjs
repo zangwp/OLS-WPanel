@@ -57,6 +57,23 @@ const buttons = dialog => dialog.children[0].children[1].children;
     assert.equal(await confirmed, true);
     assert.equal(document.activeElement, trigger);
 
+    const focusReturn = document.body.appendChild(new Element('button'));
+    const titled = context.confirmModal('This action installs every available update.', {
+        title: 'System updates', cancelLabel: 'Review packages', confirmLabel: 'Install all 2 updates',
+        focusReturn, variant: 'primary',
+    });
+    dialog = currentDialog();
+    const [title, description, actions] = dialog.children[0].children;
+    assert.equal(dialog.attributes['aria-labelledby'], title.id);
+    assert.equal(dialog.attributes['aria-describedby'], description.id);
+    assert.equal(actions.children[0].textContent, 'Review packages');
+    assert.equal(actions.children[1].className, 'btn-primary');
+    assert.equal(actions.children[1].textContent, 'Install all 2 updates');
+    dialog.emit('cancel');
+    assert.equal(await titled, false);
+    assert.equal(document.activeElement, focusReturn);
+    trigger.focus();
+
     const backdrop = context.confirmModal('Cancel via backdrop');
     currentDialog().emit('click', { clientX: 0, clientY: 0 });
     assert.equal(await backdrop, false);

@@ -50,7 +50,7 @@ function firewallManager(initialTab = 'current') {
             { key: 'panel', label: 'OLS WPanel', protocol: 'tcp', portKey: 'panel_port', sourceMode: 'current', description: 'OLS WPanel' },
         ],
         portsLoaded: false,
-        portsLoading: false, portsReadVersion: 0,
+        portsLoading: false, portsReadVersion: 0, portsError: '', portsCheckedAt: 0,
         portSubmitting: false,
         protectionSubmitting: false,
         accessRows: [],
@@ -75,6 +75,10 @@ function firewallManager(initialTab = 'current') {
         invalidateAccessPreview() { this.accessDraftVersion++; this.accessPreview = null; },
         markAccessDirty() { this.accessDirty = true; this.invalidateAccessPreview(); if (!this.accessSSHStale && !this.accessRecoveryRequired) this.accessError = ''; },
         accessRecoveryLocked() { return !!this.accessToken || this.accessRecoveryRequired; },
+        retryPortStatus() {
+            if (this.portsLoading || this.accessBusy || this.portSubmitting || this.accessRecoveryLocked()) return;
+            return this.fetchPortStatus();
+        },
         async refreshAccess() {
             if (this.accessRecoveryLocked() || this.accessBusy || this.portSubmitting) return;
             if (this.accessDirty && !await confirmModal(t('firewall.access_discard'))) return;
@@ -84,7 +88,7 @@ function firewallManager(initialTab = 'current') {
         accessCustomPort: '',
         accessCustomProtocol: 'tcp',
         addAccessRow() {
-            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.accessSSHStale || this.portStatus.access_available === false) return;
+            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.portsError || this.accessSSHStale || this.portStatus.access_available === false) return;
             const port = Number(this.accessCustomPort), protocol = this.accessCustomProtocol, key = protocol + ':' + port;
             if (!['tcp', 'udp'].includes(protocol) || !Number.isInteger(port) || port < 1 || port > 65535) { this.accessError = t('firewall.access_invalid_port'); return; }
             if (this.accessRows.some(r => r.key === key)) { this.accessError = t('firewall.access_duplicate_port'); return; }
@@ -92,7 +96,7 @@ function firewallManager(initialTab = 'current') {
             this.accessCustomPort = ''; this.markAccessDirty();
         },
         canRemoveAccessRow(row) {
-            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.accessSSHStale || this.portStatus?.access_available !== true || !row || !['tcp', 'udp'].includes(row.protocol) || !Number.isInteger(row.port) || row.port < 1 || row.port > 65535 || row.key !== row.protocol + ':' + row.port) return false;
+            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.portsError || this.accessSSHStale || this.portStatus?.access_available !== true || !row || !['tcp', 'udp'].includes(row.protocol) || !Number.isInteger(row.port) || row.port < 1 || row.port > 65535 || row.key !== row.protocol + ':' + row.port) return false;
             const current = this.accessRows.find(candidate => candidate.key === row.key);
             if (!current?.custom || current.fixed || current.protocol !== row.protocol || current.port !== row.port) return false;
             const fixedPorts = ['tcp:' + (this.portStatus.ssh_port || 22), 'tcp:' + this.portStatus.panel_port, 'tcp:80', 'tcp:443', 'udp:443', 'tcp:3306', 'tcp:6379', 'tcp:7080'];
@@ -219,7 +223,7 @@ function firewallManager(initialTab = 'current') {
             } finally { this.accessBusy = false; }
         },
         async previewAccess() {
-            if (this.accessSSHStale || this.portStatus.access_available === false) return;
+            if (this.portsLoading || this.portsError || this.accessSSHStale || this.portStatus.access_available === false) return;
             if (this.accessRows.some(r => r.scope === 'specific' && !String(r.sources).trim())) { this.accessError = t('firewall.source_required'); showToast(this.accessError, 'error'); return; }
             if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting) return;
             this.accessBusy = true; this.accessPreview = null; this.accessError = '';
@@ -233,14 +237,14 @@ function firewallManager(initialTab = 'current') {
             catch(e) { if (!this.accessSSHStale && draftVersion === this.accessDraftVersion) { this.accessError = e.message; showToast(e.message, 'error'); } } finally { this.accessBusy = false; }
         },
         async applyAccess() {
-            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.accessSSHStale || this.portStatus.access_available === false || !this.accessPreview) return;
+            if (this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.portsError || this.accessSSHStale || this.portStatus.access_available === false || !this.accessPreview) return;
             const preview = this.accessPreview, requiresConfirmation = this.accessNeedsConfirmation(preview), draftVersion = this.accessDraftVersion;
             this.accessBusy = true;
             try {
                 const publicExposure = this.accessPublicExposure(preview);
                 const confirmation = [publicExposure.length ? t('firewall.access_public_sensitive_confirm', { ports: [...new Set(publicExposure.map(rule => rule.port + '/' + rule.protocol.toUpperCase()))].join(', ') }) : '', requiresConfirmation ? t('firewall.access_apply_confirm') : ''].filter(Boolean).join('\n\n');
                 if (confirmation && !await confirmModal(confirmation)) return;
-                if (this.accessRecoveryLocked() || this.portSubmitting || this.accessSSHStale || this.portStatus.access_available === false || draftVersion !== this.accessDraftVersion || this.accessPreview !== preview) return;
+                if (this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.portsError || this.accessSSHStale || this.portStatus.access_available === false || draftVersion !== this.accessDraftVersion || this.accessPreview !== preview) return;
                 const r = await api('/firewall/ports/access/apply', { method: 'POST', body: { rules: preview.rules, fingerprint: preview.fingerprint, confirm_public: publicExposure.length > 0 }, timeout: 30000, suppressToast: true });
                 if (!r.success) { const failure = Error(r.message || t('common.operation_failed')); failure.code = r.error_code; throw failure; }
                 if (r.data?.saved === true && r.data.requires_confirmation === false && r.data.requires_ssh_validation !== true && !r.data.confirmation_token) {
@@ -332,7 +336,7 @@ function firewallManager(initialTab = 'current') {
             try {
                 const r = await api('/firewall/ports', { silent: true });
                 if (readVersion !== this.portsReadVersion) return false;
-                if (r.success && r.data && typeof r.data === 'object' && !Array.isArray(r.data)) {
+                if (r.success && typeof r.data?.access_available === 'boolean') {
                     this.portStatus = r.data;
                     if (!this.accessToken && ['pending', 'error'].includes(this.portStatus.access_change_state)) {
                         this.accessRecoveryRequired = true;
@@ -347,15 +351,23 @@ function firewallManager(initialTab = 'current') {
                     if (this.accessRecoveryRequired) this.accessError = this.portStatus.access_change_error || t('firewall.access_status_unverified');
                     if (this.portForm.source_mode === 'current') this.portForm.source = this.portStatus.current_management_ip || '';
                     this.portsLoaded = true;
+                    this.portsCheckedAt = Date.now();
+                    this.portsError = '';
                     return true;
                 }
-                return false;
-            } catch(e) { if (readVersion === this.portsReadVersion && reportError) showToast(e.message || t('common.operation_failed'), 'error'); }
+                throw new Error(r.message || t('firewall.port_status_unavailable'));
+            } catch(e) {
+                if (readVersion === this.portsReadVersion) {
+                    this.portsError = e.message || t('firewall.port_status_unavailable');
+                    this.invalidateAccessPreview();
+                    if (reportError && this.activeTab !== 'ports') showToast(this.portsError, 'error');
+                }
+            }
             finally { if (readVersion === this.portsReadVersion) this.portsLoading = false; }
             return false;
         },
         async addPortRule() {
-            if (this.portStatus.access_enabled || this.accessRecoveryLocked() || this.accessBusy || this.portSubmitting) return;
+            if (this.portStatus.access_enabled || this.accessRecoveryLocked() || this.accessBusy || this.portSubmitting || this.portsLoading || this.portsError) return;
             if (!this.portForm.port) return;
             if (this.portForm.source_mode !== 'any' && !String(this.portForm.source || '').trim()) {
                 showToast(t('firewall.source_required'), 'error');
@@ -370,7 +382,7 @@ function firewallManager(initialTab = 'current') {
                 if (this.portForm.source_mode === 'any' && !(await confirmModal(t('firewall.confirm_any_source')))) return;
                 const scope = this.portForm.source_mode === 'any' ? t('firewall.any_source') : this.portForm.source;
                 if (!(await confirmModal(t('firewall.confirm_open_port', { protocol: this.portForm.protocol.toUpperCase(), port: this.portForm.port, source: scope })))) return;
-                if (this.portStatus.access_enabled || this.accessRecoveryLocked() || this.accessBusy) return;
+                if (this.portStatus.access_enabled || this.accessRecoveryLocked() || this.accessBusy || this.portsLoading || this.portsError) return;
                 const body = { ...this.portForm, confirm_public: this.portForm.source_mode === 'any' };
                 if (body.duration_mode === 'permanent') body.duration_minutes = 0;
                 await api('/firewall/ports', { method: 'POST', body });
@@ -427,11 +439,11 @@ function firewallManager(initialTab = 'current') {
             return t('firewall.exposure_rule_dependent');
         },
         async deletePortRule(rule) {
-            if (this.portStatus.access_enabled || this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting) return;
+            if (this.portStatus.access_enabled || this.accessBusy || this.accessRecoveryLocked() || this.portSubmitting || this.portsLoading || this.portsError) return;
             this.portSubmitting = true;
             try {
                 if (!(await confirmModal(t('firewall.confirm_remove_legacy', { protocol: String(rule.protocol || '').toUpperCase(), port: rule.port })))) return;
-                if (this.portStatus.access_enabled || this.accessBusy || this.accessRecoveryLocked()) return;
+                if (this.portStatus.access_enabled || this.accessBusy || this.accessRecoveryLocked() || this.portsLoading || this.portsError) return;
                 await api('/firewall/ports/' + encodeURIComponent(rule.id), { method: 'DELETE' });
                 await this.fetchPortStatus();
                 showToast(t('firewall.legacy_removed'), 'success');

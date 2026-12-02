@@ -67,14 +67,32 @@
 
     <div class="card overview-section overview-chart" x-data="dashboardHistory()">
         <div class="overview-section-heading">
-            <h3 class="text-lg font-semibold text-white">{{t .Lang "dashboard.history_trend"}}</h3>
+            <h3 id="dashboard-history-title" class="text-lg font-semibold text-white">{{t .Lang "dashboard.history_trend"}}</h3>
             <div class="overview-range" role="group" aria-label="{{t .Lang "dashboard.history_trend"}}">
                 <button @click="range='24h'; fetchMetrics('24h')" :class="{ 'is-selected': range === '24h' }" :aria-pressed="range === '24h'">{{t .Lang "dashboard.hours_24"}}</button>
                 <button @click="range='7d'; fetchMetrics('7d')" :class="{ 'is-selected': range === '7d' }" :aria-pressed="range === '7d'">{{t .Lang "dashboard.days_7"}}</button>
                 <button @click="range='15d'; fetchMetrics('15d')" :class="{ 'is-selected': range === '15d' }" :aria-pressed="range === '15d'">{{t .Lang "dashboard.days_15"}}</button>
             </div>
         </div>
-        <div class="overview-chart-frame"><canvas id="metricsCanvas" class="w-full" height="280" role="img" aria-label="{{t .Lang "dashboard.history_trend"}}"></canvas></div>
+        <p id="metricsRangeStatus" class="text-xs text-gray-500 mb-3" hidden></p>
+        <p id="metricsEmpty" class="text-sm text-gray-500" role="status">{{t .Lang "common.loading"}}</p>
+        <div id="metricsFrame" class="overview-chart-frame" hidden>
+            <canvas id="metricsCanvas" class="w-full" height="280" role="img" aria-label="{{t .Lang "dashboard.history_trend"}}" aria-describedby="metricsRangeStatus"></canvas>
+        </div>
+        <table id="metricsSampleSummary" class="w-full text-xs mt-3" style="font-variant-numeric: tabular-nums;" aria-labelledby="dashboard-history-title" hidden>
+            <thead class="text-gray-500 border-b border-gray-700">
+                <tr>
+                    <th scope="col" class="py-2 text-left">{{t .Lang "dashboard.history_metric"}}</th>
+                    <th scope="col" class="py-2 pl-2 text-right font-medium">{{t .Lang "dashboard.history_latest_sample"}}</th>
+                    <th scope="col" class="py-2 pl-2 text-right font-medium">{{t .Lang "dashboard.history_peak_sample"}}</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr><th scope="row" class="py-1.5 text-left font-medium">CPU</th><td id="metricsLatest0" class="py-1.5 pl-2 text-right">—</td><td id="metricsPeak0" class="py-1.5 pl-2 text-right">—</td></tr>
+                <tr><th scope="row" class="py-1.5 text-left font-medium">{{t .Lang "dashboard.memory"}}</th><td id="metricsLatest1" class="py-1.5 pl-2 text-right">—</td><td id="metricsPeak1" class="py-1.5 pl-2 text-right">—</td></tr>
+                <tr><th scope="row" class="py-1.5 text-left font-medium">{{t .Lang "dashboard.chart_load_axis"}}</th><td id="metricsLatest2" class="py-1.5 pl-2 text-right">—</td><td id="metricsPeak2" class="py-1.5 pl-2 text-right">—</td></tr>
+            </tbody>
+        </table>
         <p id="metricsTimezone" class="text-xs text-gray-400 mt-3"></p>
         <p id="metricsSummary" class="text-xs text-gray-400 mt-3" hidden></p>
         <p id="metricsError" class="text-xs text-yellow-300 mt-3" role="status" hidden></p>
@@ -257,6 +275,7 @@ function dashboardTime(value, style = 'time') {
     let metricsTimes = [];
     let metricsRange = '24h';
     let requestedRange = '24h';
+    let hasMetrics = false;
     let metricsTimer = null;
     let metricsPaused = false;
     let metricsDestroyed = false;
@@ -269,8 +288,28 @@ function dashboardTime(value, style = 'time') {
     function metricStatus(id, message) {
         const element = document.getElementById(id);
         if (!element) return;
-        element.textContent = message || '';
+        if (element.textContent !== (message || '')) element.textContent = message || '';
         element.hidden = !message;
+    }
+
+    function formatMetricValue(value, percent) {
+        if (!Number.isFinite(value)) return '—';
+        return new Intl.NumberFormat(currentLocale(), {
+            style: percent ? 'percent' : 'decimal', maximumFractionDigits: percent ? 1 : 2,
+        }).format(percent ? value / 100 : value);
+    }
+
+    function showMetricSamples(series) {
+        const frame = document.getElementById('metricsFrame');
+        const summary = document.getElementById('metricsSampleSummary');
+        if (frame) frame.hidden = !hasMetrics;
+        if (summary) summary.hidden = !hasMetrics;
+        metricStatus('metricsEmpty', hasMetrics ? '' : t('dashboard.history_no_samples'));
+        if (!hasMetrics) return;
+        series.forEach((values, index) => {
+            metricStatus('metricsLatest' + index, formatMetricValue(values.at(-1), index < 2));
+            metricStatus('metricsPeak' + index, formatMetricValue(Math.max(...values), index < 2));
+        });
     }
 
     function cancelMetricsRequest() {
@@ -290,12 +329,16 @@ function dashboardTime(value, style = 'time') {
             const resp = await api('/dashboard/metrics?range=' + requestedRange, { silent: true, timeout: 15000, signal: controller.signal });
             if (requestID === metricsRequestID && !controller.signal.aborted && !metricsDestroyed && chart) {
                 if (!resp?.success || !resp.data) throw new Error(resp?.message || t('dashboard.history_load_failed'));
-                chart.data.labels = resp.data.labels || [];
-                metricsTimestamps = resp.data.timestamps || [];
+                const labels = resp.data.labels;
+                const series = [resp.data.cpu, resp.data.memory, resp.data.load];
+                if (!Array.isArray(labels) || !series.every(values => Array.isArray(values) && values.length === labels.length && values.every(Number.isFinite))) {
+                    throw new Error(t('dashboard.history_load_failed'));
+                }
+                chart.data.labels = labels;
+                metricsTimestamps = Array.isArray(resp.data.timestamps) ? resp.data.timestamps : [];
                 metricsRange = requestedRange;
                 metricsTimes = metricsTimestamps.map(timestamp => new Date(timestamp).getTime());
-                const series = [resp.data.cpu || [], resp.data.memory || [], resp.data.load || []];
-                const realTimes = metricsTimes.length > 0 && metricsTimes.length === chart.data.labels.length && metricsTimes.every(Number.isFinite) && series.every(values => values.length === metricsTimes.length);
+                const realTimes = metricsTimes.length > 0 && metricsTimes.length === labels.length && metricsTimes.every(Number.isFinite);
                 if (!realTimes) metricsTimes = [];
                 chart.options.scales.x.type = realTimes ? 'linear' : 'category';
                 chart.options.scales.x.min = realTimes ? metricsTimes[0] : undefined;
@@ -303,6 +346,10 @@ function dashboardTime(value, style = 'time') {
                 series.forEach((values, index) => {
                     chart.data.datasets[index].data = realTimes ? values.map((y, i) => ({ x: metricsTimes[i], y })) : values;
                 });
+                hasMetrics = labels.length > 0;
+                showMetricSamples(series);
+                const rangeKey = { '24h': 'hours_24', '7d': 'days_7', '15d': 'days_15' }[metricsRange];
+                metricStatus('metricsRangeStatus', hasMetrics ? t('dashboard.history_showing_range', { range: t('dashboard.' + rangeKey) }) : '');
                 metricStatus('metricsSummary', resp.data.reduced ? t('dashboard.chart_reduced_note', {
                     samples: resp.data.sample_count, shown: resp.data.displayed_points,
                     minutes: Math.ceil(resp.data.bucket_seconds / 60),
@@ -312,8 +359,10 @@ function dashboardTime(value, style = 'time') {
             }
         } catch (e) {
             if (requestID === metricsRequestID && !controller.signal.aborted) {
-                const prefix = chart?.data.labels.length ? t('dashboard.data_stale') : t('dashboard.history_load_failed');
-                metricStatus('metricsError', prefix + ': ' + (e.message || t('dashboard.history_load_failed')));
+                const failure = t('dashboard.history_load_failed');
+                const message = e.message || failure;
+                metricStatus('metricsEmpty', '');
+                metricStatus('metricsError', hasMetrics ? t('dashboard.data_stale') + ': ' + message : message === failure ? failure : failure + ': ' + message);
             }
         } finally {
             if (requestID === metricsRequestID) metricsController = null;
@@ -336,9 +385,9 @@ function dashboardTime(value, style = 'time') {
             data: {
                 labels: [],
                 datasets: [
-                    { label: 'CPU %', borderColor: cpuColor, backgroundColor: cpuColor, borderWidth: 2, data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
-                    { label: t('dashboard.chart_memory'), borderColor: memoryColor, backgroundColor: memoryColor, borderWidth: 2, data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
-                    { label: t('dashboard.chart_load'), borderColor: loadColor, backgroundColor: loadColor, borderWidth: 2, data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
+                    { label: 'CPU %', yAxisID: 'y', borderColor: cpuColor, backgroundColor: cpuColor, borderWidth: 2, data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
+                    { label: t('dashboard.chart_memory'), yAxisID: 'y', borderColor: memoryColor, backgroundColor: memoryColor, borderWidth: 2, data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
+                    { label: t('dashboard.chart_load_axis'), yAxisID: 'load', borderColor: loadColor, backgroundColor: loadColor, borderWidth: 2, borderDash: [5, 3], data: [], tension: 0, pointRadius: 0, pointHoverRadius: 5 },
                 ]
             },
             options: {
@@ -357,8 +406,17 @@ function dashboardTime(value, style = 'time') {
                         border: { display: false }
                     },
                     y: {
-                        ticks: { color: labelColor, padding: 8 },
+                        type: 'linear', position: 'left', min: 0, max: 100,
+                        title: { display: true, color: labelColor, text: t('dashboard.chart_usage_axis') },
+                        ticks: { color: labelColor, maxTicksLimit: 6, padding: 6 },
                         grid: { color: gridColor },
+                        border: { display: false }
+                    },
+                    load: {
+                        type: 'linear', position: 'right', beginAtZero: true,
+                        title: { display: true, color: labelColor, text: t('dashboard.chart_load_axis') },
+                        ticks: { color: labelColor, maxTicksLimit: 6, padding: 6 },
+                        grid: { display: false },
                         border: { display: false }
                     }
                 },
@@ -374,7 +432,7 @@ function dashboardTime(value, style = 'time') {
                                 return t('dashboard.tooltip_time', { time });
                             },
                             label: function(item) {
-                                return item.dataset.label + ': ' + item.parsed.y.toFixed(2);
+                                return item.dataset.label + ': ' + formatMetricValue(item.parsed.y, item.dataset.yAxisID !== 'load');
                             }
                         }
                     }

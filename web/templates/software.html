@@ -7,7 +7,7 @@
             <p class="text-sm text-gray-500 mt-1">{{t .Lang "software.page_help"}}</p>
         </div>
         <div class="flex flex-wrap gap-2">
-            <button type="button" @click="refreshAll()" :disabled="listLoading || healthLoading" class="btn-secondary text-sm" x-text="refreshingAll ? t('software.health_checking') : t('common.refresh')"></button>
+            <button type="button" x-show="activeSection === 'tuning'" @click="refreshAll()" :disabled="refreshingAll || listLoading || healthLoading || runtimeLoading" class="btn-secondary text-sm" x-text="refreshingAll ? t('software.health_checking') : t('software.refresh_overview')"></button>
             <a href="/{{.RandomSuffix}}/settings#system-updates" class="btn-secondary text-sm">{{t .Lang "software.manage_service_updates"}}</a>
             <button @click="showHelp = true" class="btn-secondary text-sm">{{t .Lang "software.wp_config_advice"}}</button>
         </div>
@@ -27,13 +27,16 @@
                 <h3 class="text-lg font-semibold text-white">{{t .Lang "software.php_runtimes"}}</h3>
                 <p class="text-xs text-gray-500 mt-1">{{t .Lang "software.php_runtimes_help"}}</p>
             </div>
-            <a href="/{{.RandomSuffix}}/websites" class="text-xs text-blue-400 hover:underline">{{t .Lang "software.assign_php_per_site"}}</a>
+            <div class="flex flex-wrap items-center gap-3">
+                <a href="/{{.RandomSuffix}}/websites" class="text-xs text-blue-400 hover:underline">{{t .Lang "software.assign_php_per_site"}}</a>
+                <button type="button" @click="refreshPHPChecks()" :disabled="phpChecksBusy()" class="btn-secondary text-xs">{{t .Lang "software.check_php_extensions"}}</button>
+            </div>
         </div>
         <p class="software-check-status" role="status" aria-live="polite">
             <span x-show="healthLoading">{{t .Lang "software.health_checking"}}</span>
             <span x-show="!healthLoading && !!healthError" class="text-red-400" x-text="healthError"></span>
             <span x-show="!healthLoading && !!healthError && !!health">{{t .Lang "software.health_previous_result"}}</span>
-            <span x-show="!healthLoading && !healthError && !runtimeError && !!health?.checked_at" x-text="t('software.health_checked_at', { time: healthCheckedAt() })"></span>
+            <span x-show="!!healthCheckedAt()" x-text="t('software.php_checked_at', { time: healthCheckedAt() })"></span>
         </p>
         <p x-show="runtimeLoading" class="text-sm text-gray-400 mb-3" role="status">{{t .Lang "common.loading"}}</p>
         <div x-show="!!runtimeError" class="text-sm text-red-400 mb-3" role="alert">
@@ -66,11 +69,11 @@
                             <button x-show="!runtime.installed || canRepairPHPRuntime(runtime)" @click="installPHPRuntime(runtime)" :disabled="runtime._installing || healthLoading || runtimeLoading || !!runtimeError" class="btn-primary text-xs" x-text="runtime._installing ? t('software.installing') : runtime.installed ? t('software.php_runtime_repair') : t('software.install')"></button>
                         </div>
                     </div>
+                    <p x-show="runtime.installed && !healthLoading && health && !runtimeHealthKnown(runtime.version)" class="text-xs text-yellow-400 mt-3" x-text="runtimeHealth(runtime.version).reason ? phpHealthReason(runtimeHealth(runtime.version).reason) : t('software.php_probe_retry_hint')"></p>
                     <details x-show="runtime.installed" class="software-extension-details">
                         <summary>
                             <span>{{t .Lang "software.php_extension_details"}}</span>
                         </summary>
-                        <p x-show="!runtimeHealthKnown(runtime.version)" class="software-health-help" x-text="phpHealthReason(runtimeHealth(runtime.version).reason)"></p>
                         <p x-show="runtimeHealth(runtime.version).diagnostic?.code === 'extension_abi_mismatch'" class="text-xs text-gray-400 mt-1" x-text="phpHealthDiagnostic(runtime.version)"></p>
                         <div class="software-extension-groups">
                             <template x-for="importance in ['required', 'recommended']" :key="importance">
@@ -110,12 +113,13 @@
     </div>
 
     <div x-data="processGuard()" class="card mb-6">
-        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <h3 class="text-lg font-semibold text-white">{{t .Lang "software.service_status"}}</h3>
-            <div class="flex items-center gap-3">
-                <span class="text-xs text-gray-500">{{t .Lang "software.auto_check_30s"}}</span>
-                <button type="button" @click="fetchStatus(true)" :disabled="statusLoading" class="btn-secondary text-xs">{{t .Lang "common.refresh"}}</button>
+        <div class="flex flex-wrap items-start justify-between gap-3 mb-3">
+            <div>
+                <h3 class="text-lg font-semibold text-white">{{t .Lang "software.service_status"}}</h3>
+                <p class="text-xs text-gray-500 mt-1">{{t .Lang "software.auto_check_30s"}}</p>
+                <p x-show="statusCheckedAt" class="text-xs text-gray-500 mt-1" x-text="t('software.service_checked_at', { time: fmtTime(statusCheckedAt) })"></p>
             </div>
+            <button type="button" @click="fetchStatus(true)" :disabled="statusLoading" class="btn-secondary text-xs">{{t .Lang "software.refresh_service_status"}}</button>
         </div>
         <p x-show="statusLoading" class="text-sm text-gray-400 mb-3" role="status">{{t .Lang "common.loading"}}</p>
         <div x-show="!!statusError" class="text-sm text-red-400 mb-3" role="alert">
@@ -383,7 +387,7 @@
 <script>
 function processGuard() {
     return {
-        services: [], statusLoading: false, statusFetching: false, statusLoaded: false, statusError: '',
+        services: [], statusLoading: false, statusFetching: false, statusLoaded: false, statusError: '', statusCheckedAt: '',
         actingServices: {},
         pollTimer: null, statusController: null, statusRequestID: 0,
         statusPending: false, needsFreshStatus: false,
@@ -474,6 +478,7 @@ function processGuard() {
                 if (!r.success || !Array.isArray(r.data)) throw Error(r.message || t('common.request_failed'));
                 r.data.forEach(s => s._acting = !!this.actingServices[s.service]);
                 this.services = r.data; this.statusLoaded = true; this.statusError = '';
+                this.statusCheckedAt = new Date().toISOString();
                 if (refreshVersion) this.needsFreshStatus = false;
             } catch(e) {
                 if (current()) this.statusError = e.message || t('common.request_failed');
@@ -554,6 +559,14 @@ function softwareManager() {
             this.refreshingAll = true;
             try { await Promise.all([this.fetchList(true), this.fetchHealth(true)]); }
             finally { this.refreshingAll = false; }
+        },
+        phpChecksBusy() {
+            return this.listLoading || this.healthLoading || this.runtimeLoading || this.refreshingAll || this.dependencyInstalling || this.phpRuntimes.some(runtime => runtime._installing);
+        },
+        async refreshPHPChecks() {
+            if (this.disposed || this.phpChecksBusy()) return;
+            // The existing health endpoint refreshes runtime probes and the environment card together.
+            await Promise.all([this.fetchPHPRuntimes(), this.fetchHealth(true)]);
         },
         runtimeHealth(version) {
             const runtime = (Array.isArray(this.health?.php) ? this.health.php : []).find(runtime => runtime.version === version);
@@ -646,8 +659,9 @@ function softwareManager() {
             return t(state === 'checking' ? 'software.health_checking' : state === 'stopped' ? 'software.cron_attention' : 'software.cron_check_unknown');
         },
         healthCheckedAt() {
+            if (!this.health?.checked_at) return '';
             const time = new Date(this.health?.checked_at);
-            return Number.isNaN(time.getTime()) ? '' : time.toLocaleString(document.documentElement.lang || 'zh-CN');
+            return Number.isNaN(time.getTime()) ? '' : fmtTime(this.health.checked_at);
         },
         async fetchHealth(fresh = false) {
             if (this.disposed || (this.healthLoading && !fresh)) return;

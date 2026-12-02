@@ -96,31 +96,31 @@
         </div>
     </div>
 
-    <div x-show="showLog" class="modal-overlay" @click.self="showLog = false">
-        <div class="modal-content" style="max-width: 56rem;">
+    <dialog x-effect="syncPanelDialog($el, showLog)" @cancel.prevent="showLog = false" @click.self="if (clickedDialogBackdrop($event)) showLog = false" class="panel-form-dialog" style="--panel-form-width: 56rem;" aria-labelledby="cron-execution-logs">
+        <div class="modal-content">
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-white">{{t .Lang "cron.execution_logs"}}</h3>
-                <button @click="showLog = false" class="text-gray-400 hover:text-white text-xl">&times;</button>
+                <h3 id="cron-execution-logs" class="text-lg font-bold text-white">{{t .Lang "cron.execution_logs"}}</h3>
+                <button type="button" autofocus @click="showLog = false" class="btn-secondary">{{t .Lang "dashboard.close"}}</button>
             </div>
             <pre x-text="cronLogContent" class="w-full rounded p-3 text-xs font-mono overflow-auto" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border); color: var(--panel-muted); max-height: 500px; white-space: pre-wrap; word-break: break-all;"></pre>
         </div>
-    </div>
+    </dialog>
 
-    <div x-show="showModal" class="modal-overlay" @click.self="showModal = false">
+    <dialog x-effect="syncPanelDialog($el, showModal)" @cancel.prevent="if (!saving) showModal = false" @click.self="if (!saving && clickedDialogBackdrop($event)) showModal = false" class="panel-form-dialog" aria-labelledby="cron-job-title">
         <div class="modal-content">
-            <h3 class="text-lg font-bold text-white mb-4">
+            <h3 id="cron-job-title" class="text-lg font-bold text-white mb-4">
                 <span x-show="editingId">{{t .Lang "cron.edit_job"}}</span>
                 <span x-show="!editingId">{{t .Lang "cron.create_job"}}</span>
             </h3>
             <form @submit.prevent="saveJob">
                 <fieldset :disabled="saving" class="border-0 p-0 m-0 min-w-0">
                 <div class="mb-3">
-                    <label class="label">{{t .Lang "cron.job_name"}}</label>
-                    <input type="text" x-model="form.name" class="input-field" required>
+                    <label for="cron-job-name" class="label">{{t .Lang "cron.job_name"}}</label>
+                    <input id="cron-job-name" type="text" x-model="form.name" class="input-field" required autofocus>
                 </div>
                 <div class="mb-3">
-                    <label class="label">{{t .Lang "cron.task_type"}}</label>
-                    <select x-model="form.task_type" class="input-field" @change="onTaskTypeChange(true)">
+                    <label for="cron-job-type" class="label">{{t .Lang "cron.task_type"}}</label>
+                    <select id="cron-job-type" x-model="form.task_type" class="input-field" @change="onTaskTypeChange(true)">
                         <option value="command">{{t .Lang "cron.custom_command"}}</option>
                         <option value="file_backup">{{t .Lang "cron.backup_site_files"}}</option>
 
@@ -129,8 +129,8 @@
                 <div x-show="form.task_type === 'wp_cron'" class="p-3 rounded mb-3" style="background-color: var(--panel-surface-muted);">
                     <p class="text-xs text-gray-300 mb-3"><strong class="text-white">{{t .Lang "cron.wp_cron_replace_title"}}</strong> — {{t .Lang "cron.wp_cron_replace_help"}}</p>
                     <div class="mb-2">
-                        <label class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.target_site"}}</label>
-                        <select x-model="form.site_id" class="input-field" @change="autoName('wp_cron')">
+                        <label for="cron-wordpress-site" class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.target_site"}}</label>
+                        <select id="cron-wordpress-site" x-model="form.site_id" class="input-field" @change="autoName('wp_cron')">
                             <option value="">{{t .Lang "cron.select_website"}}</option>
                             <template x-for="s in sites" :key="s.id">
                                 <option :value="s.id" x-text="s.domain"></option>
@@ -142,8 +142,8 @@
                 <div x-show="form.task_type === 'file_backup'" class="p-3 rounded mb-3" style="background-color: var(--panel-surface-muted);">
                     <p class="text-xs text-gray-400 mb-3"><strong class="text-white">{{t .Lang "cron.full_backup"}}</strong>{{t .Lang "cron.full_backup_help"}}<br><strong class="text-white">{{t .Lang "cron.smart_incremental"}}</strong>{{t .Lang "cron.smart_incremental_help"}}</p>
                     <div class="mb-2">
-                        <label class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.target_site"}}</label>
-                        <select x-model="form.site_id" class="input-field" @change="autoName('file_backup')">
+                        <label for="cron-backup-site" class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.target_site"}}</label>
+                        <select id="cron-backup-site" x-model="form.site_id" class="input-field" @change="autoName('file_backup')">
                             <option value="">{{t .Lang "cron.select_website"}}</option>
                             <template x-for="s in sites" :key="s.id">
                                 <option :value="s.id" x-text="s.domain"></option>
@@ -151,16 +151,16 @@
                         </select>
                     </div>
                     <div class="mb-2">
-                        <label class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.backup_mode"}}</label>
-                        <select x-model="form.backup_mode" class="input-field">
+                        <label for="cron-backup-mode" class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.backup_mode"}}</label>
+                        <select id="cron-backup-mode" x-model="form.backup_mode" class="input-field">
                             <option value="incremental">{{t .Lang "cron.incremental_first_full"}}</option>
                             <option value="full">{{t .Lang "cron.full_site_backup"}}</option>
                         </select>
                     </div>
                     <div x-show="form.backup_mode === 'full'" class="mb-2">
-                        <label class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.keep_local_backups"}}</label>
+                        <label for="cron-backup-retention" class="text-sm text-gray-300 mb-1 block">{{t .Lang "cron.keep_local_backups"}}</label>
                         <div class="flex items-center space-x-2">
-                            <input type="number" x-model.number="form.keep_count" class="input-field w-20 text-sm py-1.5" min="1" max="30">
+                            <input id="cron-backup-retention" type="number" x-model.number="form.keep_count" class="input-field w-20 text-sm py-1.5" min="1" max="30">
                             <span class="text-xs text-gray-500">{{t .Lang "cron.copies"}}</span>
                         </div>
                     </div>
@@ -173,8 +173,8 @@
                     </div>
                 </div>
                 <div class="mb-3">
-                    <label class="label">{{t .Lang "cron.run_schedule"}}</label>
-                    <select x-model="form.cron_expression" class="input-field">
+                    <label for="cron-job-schedule" class="label">{{t .Lang "cron.run_schedule"}}</label>
+                    <select id="cron-job-schedule" x-model="form.cron_expression" class="input-field">
                         <option value="">{{t .Lang "cron.custom_cron_expression"}}</option>
                         <option value="* * * * *">{{t .Lang "cron.every_minute"}}</option>
                         <option value="*/5 * * * *">{{t .Lang "cron.every_5_minutes"}}</option>
@@ -184,15 +184,15 @@
                         <option value="0 0 1,16 * *">{{t .Lang "cron.every_15_days"}}</option>
                         <option value="0 0 1 * *">{{t .Lang "cron.monthly_1st"}}</option>
                     </select>
-                    <input type="text" x-model="form.cron_expression" class="input-field mt-1" placeholder="{{t .Lang "cron.cron_expression_placeholder"}}">
+                    <input type="text" x-model="form.cron_expression" class="input-field mt-1" aria-label="{{t .Lang "cron.custom_cron_expression"}}" placeholder="{{t .Lang "cron.cron_expression_placeholder"}}">
                 </div>
                 <div x-show="form.task_type === 'command'" class="mb-3">
-                    <label class="label">{{t .Lang "cron.run_command"}}</label>
-                    <textarea x-model="form.command" class="input-field" rows="3" placeholder="{{t .Lang "cron.command_placeholder"}}"></textarea>
+                    <label for="cron-job-command" class="label">{{t .Lang "cron.run_command"}}</label>
+                    <textarea id="cron-job-command" x-model="form.command" class="input-field" rows="3" placeholder="{{t .Lang "cron.command_placeholder"}}"></textarea>
                 </div>
                 </fieldset>
                 <div class="flex justify-end space-x-3">
-                    <button type="button" @click="showModal = false" class="btn-secondary">{{t .Lang "cron.cancel"}}</button>
+                    <button type="button" @click="showModal = false" :disabled="saving" class="btn-secondary">{{t .Lang "cron.cancel"}}</button>
                     <button type="submit" :disabled="saving" class="btn-primary">
                         <span x-show="saving" x-text="t('common.saving')"></span>
                         <span x-show="!saving && editingId">{{t .Lang "cron.save"}}</span>
@@ -201,7 +201,7 @@
                 </div>
             </form>
         </div>
-    </div>
+    </dialog>
 </div>
 
 <script>

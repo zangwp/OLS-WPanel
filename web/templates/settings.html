@@ -210,30 +210,39 @@
                         <p class="text-xs text-gray-500">{{t .Lang "settings.auto_update_help"}}</p>
                     </div>
                     <label class="flex items-center space-x-2 text-sm text-gray-300 cursor-pointer">
-                        <input type="checkbox" x-model="autoUpdate.enabled" @change="saveAutoUpdate">
-                        <span x-text="autoUpdate.enabled ? t('settings.enabled') : t('settings.disabled')"></span>
+                        <input type="checkbox" x-model="autoUpdate.enabled" @change="saveAutoUpdate" aria-label="{{t .Lang "settings.auto_update"}}" aria-describedby="auto-update-save-status">
+                        <span :class="{ 'text-yellow-500': autoUpdateSaveError }" x-text="autoUpdateLabel()"></span>
                     </label>
                 </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
-                        <label class="label">{{t .Lang "settings.update_mode"}}</label>
-                        <select x-model="autoUpdate.mode" @change="saveAutoUpdate" class="input-field text-sm">
+                        <label class="label" for="auto-update-mode">{{t .Lang "settings.update_mode"}}</label>
+                        <select id="auto-update-mode" x-model="autoUpdate.mode" @change="saveAutoUpdate" class="input-field text-sm">
                             <option value="patch_only">{{t .Lang "settings.patch_only"}}</option>
                             <option value="all_stable">{{t .Lang "settings.all_stable"}}</option>
                         </select>
                     </div>
                     <div>
-                        <label class="label">{{t .Lang "settings.update_window"}}</label>
-                        <input type="text" x-model="autoUpdate.window" @change="saveAutoUpdate" class="input-field text-sm" placeholder="03:00-05:00">
+                        <label class="label" for="auto-update-window">{{t .Lang "settings.update_window"}}</label>
+                        <input id="auto-update-window" type="text" x-model="autoUpdate.window" @change="saveAutoUpdate" class="input-field text-sm" placeholder="03:00-05:00" aria-describedby="auto-update-window-help">
+                        <p id="auto-update-window-help" class="text-xs text-gray-500 mt-1">{{t .Lang "settings.auto_update_window_help"}}</p>
                     </div>
                     <div>
-                        <label class="label">{{t .Lang "settings.release_delay_minutes"}}</label>
-                        <input type="number" x-model.number="autoUpdate.delay" @change="saveAutoUpdate" min="1" max="1440" class="input-field text-sm">
+                        <label class="label" for="auto-update-delay">{{t .Lang "settings.release_delay_minutes"}}</label>
+                        <input id="auto-update-delay" type="number" x-model.number="autoUpdate.delay" @change="saveAutoUpdate" min="1" max="1440" class="input-field text-sm">
                     </div>
                     <div>
-                        <label class="label">{{t .Lang "settings.signature_timeout_minutes"}}</label>
-                        <input type="number" x-model.number="autoUpdate.signatureTimeout" @change="saveAutoUpdate" min="5" max="1440" class="input-field text-sm">
+                        <label class="label" for="auto-update-signature-timeout">{{t .Lang "settings.signature_timeout_minutes"}}</label>
+                        <input id="auto-update-signature-timeout" type="number" x-model.number="autoUpdate.signatureTimeout" @change="saveAutoUpdate" min="5" max="1440" class="input-field text-sm">
                     </div>
+                </div>
+                <div x-show="accountLoaded" class="flex flex-wrap items-start gap-3 mt-3 pt-3 border-t border-gray-700">
+                    <div id="auto-update-save-status" class="text-xs space-y-1" role="status" aria-live="polite" aria-atomic="true">
+                        <p x-show="autoUpdateSaving" class="text-gray-500">{{t .Lang "settings.saving"}}</p>
+                        <p x-show="autoUpdateSaveError" class="text-red-400" x-text="t(autoUpdateSaveRejected ? 'settings.auto_update_not_saved' : 'settings.auto_update_save_unconfirmed', {error: autoUpdateSaveError})"></p>
+                        <p x-show="autoUpdateBaseline" class="text-gray-500" x-text="t('settings.auto_update_confirmed', {state: t(autoUpdateBaseline?.enabled ? 'settings.enabled' : 'settings.disabled')})"></p>
+                    </div>
+                    <button type="button" x-show="autoUpdateSaveError" @click="saveAutoUpdate()" :disabled="autoUpdateSaving" class="btn-secondary text-xs">{{t .Lang "common.retry"}}</button>
                 </div>
                 <div class="mt-3 text-xs text-gray-500 space-y-1">
                     <p>{{t .Lang "settings.last_status"}}<span class="text-gray-300" x-text="autoUpdate.lastStatus || t('settings.no_data')"></span> <span x-text="autoUpdate.lastStage ? '(' + autoUpdate.lastStage + ')' : ''"></span></p>
@@ -251,16 +260,19 @@
                     <span class="text-sm text-white font-mono" x-show="checked && count > 0" x-text="t('settings.available_count', { count })"></span>
                     <span class="text-xs text-gray-500" x-show="checked && count === 0">{{t .Lang "settings.up_to_date"}}</span>
                 </div>
+                <p x-show="checkError" class="text-xs text-red-400 mb-3" role="alert" x-text="checkError"></p>
+                <p x-show="reviewMessage" class="text-xs text-yellow-500 mb-3" role="status" x-text="reviewMessage"></p>
                 <div x-show="count > 0" class="mb-3">
                     <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <div class="flex flex-wrap items-center gap-2">
-                            <button type="button" @click="filter = 'all'" :class="filter === 'all' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_all') + ' (' + count + ')' "></button>
-                            <button type="button" @click="filter = 'security'" :class="filter === 'security' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_security') + ' (' + securityCount + ')' "></button>
-                            <button type="button" @click="filter = 'regular'" :class="filter === 'regular' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_regular') + ' (' + regularCount + ')' "></button>
+                        <div class="flex flex-wrap items-center gap-2" role="group" aria-labelledby="system-update-list-filter">
+                            <span id="system-update-list-filter" class="text-xs text-gray-500">{{t .Lang "settings.update_list_filter"}}</span>
+                            <button type="button" @click="filter = 'all'" :aria-pressed="filter === 'all'" :class="filter === 'all' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_all') + ' (' + count + ')' "></button>
+                            <button type="button" @click="filter = 'security'" :aria-pressed="filter === 'security'" :class="filter === 'security' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_security') + ' (' + securityCount + ')' "></button>
+                            <button type="button" @click="filter = 'regular'" :aria-pressed="filter === 'regular'" :class="filter === 'regular' ? 'btn-primary text-xs' : 'btn-secondary text-xs'" x-text="t('settings.update_filter_regular') + ' (' + regularCount + ')' "></button>
                         </div>
-                        <button type="button" @click="listOpen = !listOpen" class="text-xs text-blue-400 hover:text-blue-300" x-text="listOpen ? t('settings.hide_update_list') : t('settings.show_update_list')"></button>
+                        <button type="button" @click="listOpen = !listOpen" :aria-expanded="listOpen" aria-controls="system-update-packages" class="text-xs text-blue-400 hover:text-blue-300" x-text="listOpen ? t('settings.hide_update_list') : t('settings.show_update_list')"></button>
                     </div>
-                    <div x-show="listOpen" class="p-2 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
+                    <div id="system-update-packages" x-show="listOpen" class="p-2 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
                         <div class="space-y-2 pr-1" style="max-height: 22rem; overflow-y: auto; overscroll-behavior: contain;">
                             <template x-for="pkg in filteredPackages" :key="pkg.name">
                                 <div class="flex flex-wrap items-center justify-between gap-3 p-2 rounded" style="background-color: var(--panel-surface-muted); border: 1px solid var(--panel-border);">
@@ -280,8 +292,8 @@
                     <p class="text-xs text-gray-500 mt-2">{{t .Lang "settings.system_update_help"}}</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-3 py-2" style="background-color: var(--panel-surface);">
-                    <button @click="check(true)" :disabled="checking || updating" class="btn-secondary text-xs" x-text="checking ? t('settings.checking') : t('settings.refresh')"></button>
-                    <button @click="doUpdate()" x-show="count > 0" :disabled="updating || confirming" class="btn-primary text-xs" x-text="updating ? t('settings.updating') : t('settings.one_click_update')"></button>
+                    <button type="button" @click="check(true)" :disabled="checking || updating || confirming" class="btn-secondary text-xs" x-text="checking ? t('settings.checking') : t('settings.refresh')"></button>
+                    <button type="button" @click="doUpdate()" x-show="count > 0" :disabled="updating || checking || !!checkError" class="btn-primary text-xs" x-text="updating ? t('settings.updating') : t('settings.install_all_updates', {count})"></button>
                 </div>
                 <p x-show="count > 0" class="text-xs text-yellow-500 mt-2">{{t .Lang "settings.system_update_warning"}}</p>
                 <p x-show="lastMessage && !msg" x-cloak class="mt-3 text-xs text-gray-500">
@@ -698,7 +710,7 @@ function panelSettings() {
         accountLoaded: false,
         accountLoadError: '',
         settingsReadGeneration: 0, settingsBaseline: null, autoUpdateBaseline: null,
-        autoUpdateSaving: false, autoUpdatePending: false,
+        autoUpdateSaving: false, autoUpdatePending: false, autoUpdateSaveError: '', autoUpdateSaveRejected: false, autoUpdateSaveVersion: 0,
         accountSaved: false,
         autoUpdate: {
             enabled: false,
@@ -758,6 +770,8 @@ function panelSettings() {
             const generation = ++this.settingsReadGeneration;
             const before = Object.fromEntries(['panelTitle', 'username', 'basicAuthUser', 'githubProxy', 'timezone', 'hostname'].map(key => [key, this[key]]));
             const beforeAuto = Object.fromEntries(['enabled', 'mode', 'window', 'delay', 'signatureTimeout'].map(key => [key, this.autoUpdate[key]]));
+            const autoSaveVersion = this.autoUpdateSaveVersion;
+            const autoSaveInProgress = this.autoUpdateSaving;
             this.settingsBaseline ||= { ...before };
             this.autoUpdateBaseline ||= { ...beforeAuto };
             const baseline = { ...this.settingsBaseline }, autoBaseline = { ...this.autoUpdateBaseline };
@@ -790,8 +804,10 @@ function panelSettings() {
                         window: au.panel_auto_update_window || '03:00-05:00', delay: Number(au.panel_auto_update_release_delay_minutes || 15),
                         signatureTimeout: Number(au.panel_auto_update_signature_timeout_minutes || 120)
                     };
-                    mergeSettingsDraft(this.autoUpdate, autoValues, autoBaseline, beforeAuto);
-                    this.autoUpdateBaseline = autoValues;
+                    if (!autoSaveInProgress && autoSaveVersion === this.autoUpdateSaveVersion) {
+                        mergeSettingsDraft(this.autoUpdate, autoValues, autoBaseline, beforeAuto);
+                        this.autoUpdateBaseline = autoValues;
+                    }
                     this.autoUpdate.lastTarget = au.panel_auto_update_last_target_version || '';
                     this.autoUpdate.lastStatus = au.panel_auto_update_last_status || '';
                     this.autoUpdate.lastStage = au.panel_auto_update_last_stage || '';
@@ -945,11 +961,19 @@ function panelSettings() {
                 showToast(t('settings.updated'), 'success');
             } catch(e) { showToast(e.message, 'error'); }
         },
+        autoUpdateLabel() {
+            const state = t(this.autoUpdate.enabled ? 'settings.enabled' : 'settings.disabled');
+            if (this.autoUpdateSaving) return t('settings.saving');
+            return this.autoUpdateSaveError ? t('settings.auto_update_draft', {state}) : state;
+        },
         async saveAutoUpdate() {
-            if (!this.accountLoaded) return;
+            if (!this.accountLoaded || this.disposed) return;
             this.autoUpdatePending = true;
             if (this.autoUpdateSaving) return;
             this.autoUpdateSaving = true;
+            this.autoUpdateSaveVersion++;
+            this.autoUpdateSaveError = '';
+            this.autoUpdateSaveRejected = false;
             try {
                 while (this.autoUpdatePending) {
                     this.autoUpdatePending = false;
@@ -957,18 +981,24 @@ function panelSettings() {
                         enabled: this.autoUpdate.enabled, mode: this.autoUpdate.mode, window: this.autoUpdate.window,
                         delay: Number(this.autoUpdate.delay || 15), signatureTimeout: Number(this.autoUpdate.signatureTimeout || 120)
                     };
-                    const r = await api('/settings', { method: 'PUT', body: {
+                    const r = await api('/settings', { method: 'PUT', suppressToast: true, timeout: 15000, body: {
                         panel_auto_update_enabled: submitted.enabled ? 'true' : 'false',
                         panel_auto_update_mode: submitted.mode,
                         panel_auto_update_window: submitted.window,
                         panel_auto_update_release_delay_minutes: String(submitted.delay),
                         panel_auto_update_signature_timeout_minutes: String(submitted.signatureTimeout)
                     } });
-                    if (!r.success) throw new Error(r.message || t('settings.save_failed'));
+                    if (this.disposed) return;
+                    if (!r.success) throw Object.assign(new Error(r.message || t('settings.save_failed')), { applicationRejected: true });
                     this.autoUpdateBaseline = submitted;
                 }
-                showToast(t('settings.auto_update_saved'), 'success');
-            } catch(e) { this.autoUpdatePending = false; showToast(e.message, 'error'); }
+            } catch(e) {
+                this.autoUpdatePending = false;
+                if (!this.disposed) {
+                    this.autoUpdateSaveError = e.message || t('settings.save_failed');
+                    this.autoUpdateSaveRejected = e.applicationRejected === true;
+                }
+            }
             finally { this.autoUpdateSaving = false; }
         },
         async testProxy() {
@@ -1438,6 +1468,8 @@ function systemUpdate() {
         count: 0,
         checked: false,
         checking: false,
+        checkError: '',
+        reviewMessage: '',
         updating: false,
         confirming: false,
         msg: '',
@@ -1478,19 +1510,25 @@ function systemUpdate() {
         async check(fresh = false) {
             if (this.checking) return false;
             this.checking = true;
+            this.checkError = '';
+            this.reviewMessage = '';
             try {
                 const r = await settingsRead(this, '/system/updates' + (fresh ? '?fresh=1' : ''), 130000);
                 if (!r) return false;
-                if (r.success) {
-                    this.packages = r.data.packages || [];
-                    this.count = r.data.count || 0;
-                    this.distribution = r.data.distribution || '';
-                    this.packageCatalogURL = r.data.package_catalog_url || '';
-                    this.checked = true;
+                if (!Array.isArray(r.data?.packages) || r.data.count !== r.data.packages.length) {
+                    throw new Error(t('settings.system_update_check_failed'));
                 }
+                this.packages = r.data.packages;
+                this.count = r.data.count;
+                this.distribution = r.data.distribution || '';
+                this.packageCatalogURL = r.data.package_catalog_url || '';
+                this.checked = true;
                 return true;
-            } catch(e) { showToast(e.message, 'error'); return false; }
+            } catch(e) { this.checkError = e.message || t('settings.system_update_check_failed'); return false; }
             finally { this.checking = false; }
+        },
+        packageScope() {
+            return JSON.stringify(this.packages.map(pkg => JSON.stringify([pkg.name, pkg.version, pkg.repo])).sort());
         },
         packageDetailsURL(name) {
             return this.packageCatalogURL + encodeURIComponent(name);
@@ -1575,12 +1613,26 @@ function systemUpdate() {
             return parsed.toLocaleString();
         },
         async doUpdate() {
-            if (this.updating || this.confirming || this.disposed) return;
+            if (this.updating || this.confirming || this.checking || this.checkError || !this.checked || !this.count || this.disposed) return;
+            this.reviewMessage = '';
+            const count = this.count, approvedScope = this.packageScope();
             this.confirming = true;
-            let confirmed;
-            try { confirmed = await confirmModal(t('settings.confirm_system_update')); }
+            try {
+                const confirmed = await confirmModal(t('settings.confirm_system_update_scope', {count}), {
+                    title: t('settings.install_all_updates', {count}),
+                    confirmLabel: t('settings.install_all_updates', {count}),
+                    variant: 'primary'
+                });
+                if (!confirmed || this.disposed || this.updating || !await this.check(true)) return;
+                if (this.count !== count || this.packageScope() !== approvedScope) {
+                    this.reviewMessage = t('settings.system_update_scope_changed');
+                    this.filter = 'all';
+                    this.listOpen = this.count > 0;
+                    return;
+                }
+            }
             finally { this.confirming = false; }
-            if (!confirmed || this.disposed || this.updating) return;
+            if (this.disposed || this.updating) return;
             clearTimeout(this.successTimer);
             this.successTimer = null;
             this.updating = true;

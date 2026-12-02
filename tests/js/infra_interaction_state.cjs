@@ -291,7 +291,7 @@ test('software health-only refresh does not animate the separate refresh-all act
     const request = deferred(); context.api = async () => request.promise;
     const refresh = page.fetchHealth(true);
     assert.equal(page.healthLoading, true);
-    assert.equal(buttonExpression(html, 'refreshAll()', 'x-text', page), 'common.refresh');
+    assert.equal(buttonExpression(html, 'refreshAll()', 'x-text', page), 'software.refresh_overview');
     request.resolve(ok({})); await refresh;
     assert.equal(page.refreshingAll, false);
 });

@@ -263,6 +263,36 @@ test('an older status response cannot re-enable policy editing while an SSH tran
     assert.equal(page.accessPreview,null);
 });
 
+test('port status stays unknown until a valid read and stale after a failed refresh without losing the draft', async () => {
+    const {page, context, calls, state} = setup();
+    const read = context.api;
+    context.api = async () => ({success:true,data:{}});
+    assert.equal(await page.fetchPortStatus(), false);
+    assert.equal(page.portsLoaded, false);
+    assert.equal(page.portsCheckedAt, 0);
+    assert.equal(page.portsError, 'firewall.port_status_unavailable');
+    context.api = read;
+    assert.equal(await page.retryPortStatus(), true);
+    const checkedAt = page.portsCheckedAt, before = draft(page);
+    page.accessPreview = {fingerprint:'stale-preview'};
+    state.now += 3000;
+    context.api = async () => { throw new Error('refresh failed'); };
+    assert.equal(await page.fetchPortStatus(), false);
+    assert.equal(page.portsLoaded, true);
+    assert.equal(page.portsCheckedAt, checkedAt);
+    assert.equal(page.portsError, 'refresh failed');
+    assert.deepEqual(clone(page.accessRows), before);
+    assert.equal(page.accessPreview, null);
+    context.api = read;
+    const readCount = calls.length;
+    await page.startAccessSave();
+    assert.equal(calls.length, readCount);
+    assert.equal(await page.retryPortStatus(), true);
+    assert.equal(page.portsCheckedAt, state.now);
+    assert.equal(page.portsError, '');
+    assert.deepEqual(clone(page.accessRows), before);
+});
+
 test('explicit refresh requires consent before discarding a draft, and accepted refresh loads current rules', async () => {
     const {page, context, calls} = setup(), before = draft(page);
     context.confirmModal = async () => false; await page.refreshAccess();

@@ -24,7 +24,7 @@
                 <p class="text-xs text-gray-500 mt-1">{{t .Lang "files.directory_list_subtitle"}}</p>
                 <p class="text-xs text-gray-500 mt-1">{{t .Lang "files.protection_status_help"}}</p>
             </div>
-            <input type="search" x-model.trim="siteSearch" class="input-field w-full sm:w-80 text-sm" placeholder="{{t .Lang "files.search_directories_placeholder"}}">
+            <input type="search" x-model.trim="siteSearch" class="input-field w-full sm:w-80 text-sm" aria-label="{{t .Lang "files.search_directories_placeholder"}}" placeholder="{{t .Lang "files.search_directories_placeholder"}}">
         </div>
 
         <div x-show="sitesLoading" class="text-center py-8 text-gray-500">{{t .Lang "files.loading_directories"}}</div>
@@ -50,8 +50,7 @@
                         <tr @click="openRoot(site.id)" class="border-b border-gray-700/50 cursor-pointer hover:bg-gray-800/50">
                             <td class="py-3 pr-4">
                                 <div class="text-white font-medium" x-text="site.domain"></div>
-                                <div x-show="site.status === 'active'" class="text-xs text-gray-500">{{t .Lang "website.status_running"}}</div>
-                                <div x-show="site.status !== 'active'" class="text-xs text-gray-500">{{t .Lang "website.status_paused"}}</div>
+                                <div class="text-xs mt-1"><span :class="websiteStatus(site.status).badge" x-text="t(websiteStatus(site.status).key)"></span></div>
                             </td>
                             <td class="py-3 pr-4 text-gray-300" x-text="site.site_type === 'wordpress' ? 'WordPress' : 'PHP'"></td>
                             <td class="py-3 pr-4 font-mono text-xs text-gray-400" x-text="site.web_root"></td>
@@ -165,8 +164,8 @@
             <a :href="fileProtectionURL(selectedSiteInfo())" class="btn-secondary text-xs self-start sm:self-auto whitespace-nowrap">{{t .Lang "files.manage_protection"}}</a>
         </div>
 
-        <div class="flex flex-wrap items-center gap-3 mb-4">
-            <div class="flex items-center space-x-2 overflow-x-auto whitespace-nowrap text-sm" style="flex: 1 0 auto; min-width: 20rem; max-width: 100%;">
+        <div class="file-table-toolbar mb-4">
+            <nav class="file-path flex items-center space-x-2 overflow-x-auto whitespace-nowrap text-sm" aria-label="{{t .Lang "files.current_path"}}">
                 <template x-for="(seg, idx) in breadcrumbs()" :key="idx">
                     <span>
                         <span class="text-gray-500" x-show="idx > 0"> / </span>
@@ -174,11 +173,11 @@
                               :aria-current="idx === breadcrumbs().length - 1 ? 'location' : null" @click="goToBreadcrumb(idx)" x-text="seg.label"></button>
                     </span>
                 </template>
-            </div>
-            <div class="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
+            </nav>
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
                 <form @submit.prevent="startSearch()" class="flex flex-wrap items-center gap-2">
-                    <input type="search" x-model.trim="search.query" maxlength="256" class="input-field w-48 text-sm" placeholder="{{t .Lang "files.search_placeholder"}}">
-                    <select x-model="search.scope" class="input-field w-44 text-sm">
+                    <input type="search" x-model.trim="search.query" maxlength="256" class="input-field w-48 text-sm" aria-label="{{t .Lang "files.search"}}" placeholder="{{t .Lang "files.search_placeholder"}}">
+                    <select x-model="search.scope" class="input-field w-44 text-sm" aria-label="{{t .Lang "files.search_scope"}}">
                         <option value="current">{{t .Lang "files.search_scope_current"}}</option>
                         <option value="subtree">{{t .Lang "files.search_scope_subtree"}}</option>
                     </select>
@@ -196,7 +195,7 @@
                 </button>
                 <button @click="openRemoteImport()" :disabled="!hasSelectedRoot() || remoteImporting || loadingFiles" class="btn-secondary text-sm">{{t .Lang "files.remote_import"}}</button>
                 <form @submit.prevent="uploadFile" class="flex items-center gap-2">
-                    <input type="file" @change="fileSelected($event)" :disabled="!hasSelectedRoot() || uploading" class="input-field w-32 sm:w-48 md:w-64 text-sm">
+                    <input type="file" @change="fileSelected($event)" :disabled="!hasSelectedRoot() || uploading" class="input-field w-32 sm:w-48 md:w-64 text-sm" aria-label="{{t .Lang "files.select_upload_file"}}">
                     <button type="submit" class="btn-primary text-sm" :disabled="!hasSelectedRoot() || !uploadTarget || uploading || loadingFiles" x-text="uploading ? t('files.uploading', { progress: uploadProgress }) : t('files.upload')"></button>
                 </form>
             </div>
@@ -219,16 +218,19 @@
             <button @click="showRename = false" class="btn-secondary text-sm">{{t .Lang "files.cancel"}}</button>
         </div>
 
-        <div class="overflow-x-auto">
-            <table class="w-full">
+        <div class="file-compact-controls mb-3">
+            <label class="inline-flex items-center gap-2 text-sm"><input type="checkbox" x-model="showTableDetails"> {{t .Lang "files.show_table_details"}}</label>
+        </div>
+        <div class="file-table-viewport overflow-x-auto" role="region" tabindex="0" aria-label="{{t .Lang "files.directory_contents"}}">
+            <table class="file-entries w-full" :class="{ 'show-file-details': showTableDetails }">
                 <thead class="border-b border-gray-700">
                     <tr>
-                        <th class="table-header w-10"><input type="checkbox" @change="selectAll($event.target.checked)" :disabled="search.active || visibleFiles.length === 0"></th>
+                        <th class="table-header w-10"><input type="checkbox" aria-label="{{t .Lang "files.select_listed_files"}}" @change="selectAll($event.target.checked)" :disabled="search.active || visibleFiles.length === 0"></th>
                         <th class="table-header" :aria-sort="sortBy === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('name')">{{t .Lang "files.name"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('name')"></span></button></th>
-                        <th class="table-header" :aria-sort="sortBy === 'type' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('type')">{{t .Lang "files.type"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('type')"></span></button></th>
+                        <th class="table-header file-extra-column" :aria-sort="sortBy === 'type' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('type')">{{t .Lang "files.type"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('type')"></span></button></th>
                         <th class="table-header" :aria-sort="sortBy === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('size')">{{t .Lang "files.size"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('size')"></span></button></th>
-                        <th class="table-header">{{t .Lang "files.permissions"}}</th>
-                        <th class="table-header" :aria-sort="sortBy === 'time' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('time')">{{t .Lang "files.modified_at"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('time')"></span></button></th>
+                        <th class="table-header file-extra-column">{{t .Lang "files.permissions"}}</th>
+                        <th class="table-header file-extra-column" :aria-sort="sortBy === 'time' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="hover:text-white" @click="setSort('time')">{{t .Lang "files.modified_at"}}<span aria-hidden="true" class="ml-1 text-xs" x-text="sortMark('time')"></span></button></th>
                         <th class="table-header">{{t .Lang "files.actions"}}</th>
                     </tr>
                 </thead>
@@ -240,14 +242,14 @@
                     <template x-for="f in visibleFiles" :key="f.path || f.name">
                         <tr class="border-b border-gray-700/50" :class="isSelected(f.name) ? 'bg-blue-900/20' : ''">
                             <td class="table-cell">
-                                <input type="checkbox" x-show="!search.active" :checked="isSelected(f.name)" @click.stop @change="toggleSelect(f.name, $event.target.checked)">
+                                <input type="checkbox" x-show="!search.active" :aria-label="t('files.select_named_item', { name: f.name })" :checked="isSelected(f.name)" @click.stop @change="toggleSelect(f.name, $event.target.checked)">
                             </td>
-                            <td class="table-cell">
-                                <button type="button" x-show="f.is_dir" class="hover:text-blue-400" @click="search.active ? openSearchResult(f) : enterDir(f.name)" x-text="'📁 ' + f.name"></button>
+                            <td class="table-cell file-entry-name">
+                                <button type="button" x-show="f.is_dir" class="hover:text-blue-400 text-left" @click="search.active ? openSearchResult(f) : enterDir(f.name)" x-text="'📁 ' + f.name"></button>
                                 <span x-show="!f.is_dir" x-text="'📄 ' + f.name"></span>
                                 <div x-show="search.active" class="mt-1 text-xs text-gray-500" x-text="t('files.search_result_path', { path: f.parent_path })"></div>
                             </td>
-                            <td class="table-cell text-sm" x-text="f.is_dir ? t('files.file_type_dir') : t('files.file_type_file')"></td>
+                            <td class="table-cell text-sm file-extra-column" x-text="f.is_dir ? t('files.file_type_dir') : t('files.file_type_file')"></td>
                             <td class="table-cell text-sm">
                                 <span x-show="!f.is_dir" x-text="formatBytes(f.size)"></span>
                                 <button x-show="f.is_dir && !search.active" type="button" @click.stop="calculateDirectorySize(selectedSite, pathFor(f.name))" :aria-busy="directorySizeState(selectedSite, pathFor(f.name)).loading" :class="directorySizeState(selectedSite, pathFor(f.name)).loading ? 'text-gray-500' : 'text-blue-400 hover:text-blue-300'" class="cursor-pointer text-xs">
@@ -258,15 +260,20 @@
                                 <span x-show="f.is_dir && search.active" class="text-gray-500">—</span>
                                 <div x-show="f.is_dir && !search.active && directorySizeState(selectedSite, pathFor(f.name)).calculated_at" class="text-xs text-gray-600 mt-1"><span>{{t .Lang "files.calculated_at"}}</span><span x-text="formatCalculatedTime(directorySizeState(selectedSite, pathFor(f.name)).calculated_at)"></span></div>
                             </td>
-                            <td class="table-cell font-mono text-xs" x-text="f.mode"></td>
-                            <td class="table-cell text-xs" x-text="f.mod_time"></td>
+                            <td class="table-cell font-mono text-xs file-extra-column" x-text="f.mode"></td>
+                            <td class="table-cell text-xs file-extra-column" x-text="f.mod_time"></td>
                             <td class="table-cell">
-                                <div x-show="!search.active" class="flex flex-wrap gap-1">
-                                    <button x-show="!f.is_dir" @click="downloadFile(f.name)" class="btn-primary text-xs py-1 px-2">{{t .Lang "files.download"}}</button>
-                                    <button @click="startRename(f.name)" class="btn-secondary text-xs py-1 px-2">{{t .Lang "files.rename"}}</button>
-                                    <button @click="compressItems([f.name])" :disabled="archiveBusy" class="btn-secondary text-xs py-1 px-2" :title="f.is_dir ? t('files.compress_directory_title') : t('files.compress_file_title')">{{t .Lang "files.compress"}}</button>
-                                    <button x-show="isArchive(f.name)" @click="decompressFile(f.name)" :disabled="archiveBusy" class="btn-secondary text-xs py-1 px-2">{{t .Lang "files.extract"}}</button>
-                                    <button @click="deleteItems([f.name])" class="btn-danger text-xs py-1 px-2">{{t .Lang "files.delete"}}</button>
+                                <div x-show="!search.active">
+                                    <details name="file-entry-actions" class="file-entry-actions">
+                                        <summary class="btn-secondary text-xs" :aria-label="t('files.actions_for_item', { name: f.name })">{{t .Lang "website.more_actions"}}</summary>
+                                        <div class="file-entry-options">
+                                            <button type="button" x-show="!f.is_dir" @click="downloadFile(f.name)" class="btn-secondary text-xs">{{t .Lang "files.download"}}</button>
+                                            <button type="button" @click="startRename(f.name)" class="btn-secondary text-xs">{{t .Lang "files.rename"}}</button>
+                                            <button type="button" @click="compressItems([f.name])" :disabled="archiveBusy" class="btn-secondary text-xs" :title="f.is_dir ? t('files.compress_directory_title') : t('files.compress_file_title')">{{t .Lang "files.compress"}}</button>
+                                            <button type="button" x-show="isArchive(f.name)" @click="decompressFile(f.name)" :disabled="archiveBusy" class="btn-secondary text-xs">{{t .Lang "files.extract"}}</button>
+                                            <button type="button" @click="deleteItems([f.name])" class="btn-danger text-xs">{{t .Lang "files.delete"}}</button>
+                                        </div>
+                                    </details>
                                 </div>
                                 <div x-show="search.active" class="flex flex-wrap gap-1">
                                     <button x-show="!f.is_dir" @click="downloadPath(f.path)" class="btn-primary text-xs py-1 px-2">{{t .Lang "files.download"}}</button>
@@ -304,6 +311,7 @@
     </div>
 </div>
 
+{{template "website_registry_script" .}}
 <script>
 function fileManager() {
     return {
@@ -338,6 +346,7 @@ function fileManager() {
         selected: [],
         directorySizes: {},
         sortBy: 'name',
+        showTableDetails: false,
         sortDir: 'asc',
         page: 1,
         perPage: 50,

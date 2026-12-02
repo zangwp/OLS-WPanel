@@ -8,6 +8,7 @@ const html = fs.readFileSync(path.join(__dirname, '../../web/templates/settings.
 const source = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1].replace(/{{[\s\S]*?}}/g, 'translated')).join('\n');
 const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const packageCandidate = {name:'curl', version:'2', repo:'stable-security'};
 function setup(section = 'general') {
     const calls = [], listeners = new Set(), timers = new Map(), storage = new Map();
     const context = {
@@ -181,7 +182,37 @@ test('failed automatic update save retains newer edits, releases the queue, and 
     context.api = (url, options) => { const pending = deferred(); writes.push({url, options, ...pending}); return pending.promise; };
     const saving = page.saveAutoUpdate(); page.autoUpdate.window = '10:00-11:00'; await page.saveAutoUpdate();
     writes[0].resolve({success:false,message:'write failed'}); await saving; assert.equal(writes.length, 1); assert.equal(page.autoUpdateSaving, false); assert.equal(page.autoUpdatePending, false); assert.equal(page.autoUpdate.window, '10:00-11:00'); assert.equal(page.autoUpdateBaseline, null);
+    assert.equal(page.autoUpdateSaveError, 'write failed');
+    assert.equal(page.autoUpdateSaveRejected, true);
     const retry = page.saveAutoUpdate(); assert.equal(writes[1].options.body.panel_auto_update_window, '10:00-11:00'); writes[1].resolve({success:true}); await retry; assert.equal(page.autoUpdateBaseline.window, '10:00-11:00');
+    assert.equal(page.autoUpdateSaveError, '');
+});
+
+test('auto-update settings keep the last confirmed value when the save response is lost', async () => {
+    const {context} = setup(), page = context.panelSettings();
+    page.accountLoaded = true;
+    page.autoUpdateBaseline = {enabled:false};
+    page.autoUpdate.enabled = true;
+    context.api = async () => { throw new Error('Response lost'); };
+    await page.saveAutoUpdate();
+    assert.equal(page.autoUpdateSaveError, 'Response lost');
+    assert.equal(page.autoUpdateSaveRejected, false);
+    assert.equal(page.autoUpdateBaseline.enabled, false);
+    assert.equal(page.autoUpdate.enabled, true);
+});
+
+test('an older settings read cannot replace the confirmed auto-update state after a save', async () => {
+    const {context} = setup(), page = context.panelSettings(), write = deferred(), read = deferred();
+    page.accountLoaded = true;
+    context.api = (_url, options) => options?.method ? write.promise : read.promise;
+    page.autoUpdate.enabled = true;
+    const save = page.saveAutoUpdate(), fetch = page.fetchSettings();
+    write.resolve({success:true}); await save;
+    read.resolve({success:true, data:{username:'admin', basic_auth_user:'gate', panel_auto_update:{panel_auto_update_enabled:'false'}}}); await fetch;
+    assert.equal(page.autoUpdate.enabled, true);
+    assert.equal(page.autoUpdateBaseline.enabled, true);
+    assert.equal(page.accountLoaded, true);
+    page.destroy();
 });
 
 test('unknown restore status retains the job ID and blocks a second restore or backup', async () => {
@@ -295,9 +326,11 @@ test('update confirmation prevents duplicate writes for both panel and system up
     for (const factory of ['versionCheck', 'systemUpdate']) {
         const {context} = setup();
         const page = context[factory]();
+        if (factory === 'systemUpdate') Object.assign(page, {packages:[packageCandidate], count:1, checked:true});
         let confirm, confirmations = 0, writes = 0;
         context.confirmModal = () => { confirmations++; return new Promise(resolve => { confirm = resolve; }); };
         context.api = async url => {
+            if (url === '/system/updates?fresh=1') return {success:true, data:{packages:[packageCandidate],count:1}};
             if (url.endsWith('/do')) writes++;
             return {success:true, data:url.includes('/system/') ? {status:'running'} : {running:false, completed:true}};
         };
@@ -359,12 +392,34 @@ test('historic system update success reuses a warm section and probes packages o
 test('a running update received during confirmation prevents a second write', async () => {
     for (const factory of ['versionCheck', 'systemUpdate']) {
         const {context} = setup(); const page = context[factory]();
+        if (factory === 'systemUpdate') Object.assign(page, {packages:[packageCandidate], count:1, checked:true});
         let confirm, writes = 0;
         context.confirmModal = () => new Promise(resolve => { confirm = resolve; });
         context.api = async () => { writes++; return {success:true,data:{status:'running'}}; };
         const action = page.doUpdate(); page.updating = true; confirm(true); await action;
         assert.equal(writes, 0); page.destroy();
     }
+});
+
+test('changed system package scope must be reviewed again even when the package count stays the same', async () => {
+    const {context, pages, calls} = setup('updates'); const page = pages[3];
+    Object.assign(page, {packages:[packageCandidate], count:1, checked:true, filter:'security'});
+    const currentPackage = {...packageCandidate, version:'3'};
+    context.confirmModal = async (_message, options) => { assert.equal(options.confirmLabel, 'settings.install_all_updates'); return true; };
+    context.api = async (url, options) => {
+        calls.push({url,options});
+        if (url === '/system/updates?fresh=1') return {success:true, data:{packages:[currentPackage], count:1}};
+        assert.equal(url, '/system/updates/do');
+        return {success:true,data:{status:'running'}};
+    };
+    await page.doUpdate();
+    assert.deepEqual(calls.map(call => call.url), ['/system/updates?fresh=1']);
+    assert.equal(page.reviewMessage, 'settings.system_update_scope_changed');
+    assert.equal(page.filter, 'all'); assert.equal(page.listOpen, true);
+    await page.doUpdate();
+    assert.deepEqual(calls.map(call => call.url), ['/system/updates?fresh=1', '/system/updates?fresh=1', '/system/updates/do']);
+    assert.equal(page.reviewMessage, '');
+    page.destroy();
 });
 
 test('lost update POST response preserves authoritative running state and blocks retry', async () => {

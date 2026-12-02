@@ -576,6 +576,13 @@
     "english": "English"
   },
   "dashboard": {
+    "history_metric": "Metric",
+    "chart_usage_axis": "Usage (%)",
+    "chart_load_axis": "1-minute load",
+    "history_latest_sample": "Latest sample",
+    "history_peak_sample": "Range peak",
+    "history_showing_range": "Displayed range · {{range}}",
+    "history_no_samples": "No monitoring samples in this time range.",
     "vps_management": "Server information",
     "update_available": "New version {{version}}",
     "system_updates": "{{count}} system updates",
@@ -1082,6 +1089,12 @@
     "operation_blocked": "AI development access is active for this site. Disable it from the website details page before continuing."
   },
   "software": {
+    "refresh_overview": "Refresh Software Details",
+    "check_php_extensions": "Check PHP Extensions",
+    "php_checked_at": "PHP results checked at {{time}}",
+    "refresh_service_status": "Refresh Service Status",
+    "service_checked_at": "Last successful read at {{time}}",
+    "php_probe_retry_hint": "Check PHP extensions again. If the result is still unconfirmed, review the extension and OPcache details.",
     "service_empty": "No services to display.",
     "runtime_empty": "No PHP runtimes were detected.",
     "previous_result": "Showing the last successful result; the current state is unverified.",
@@ -1575,6 +1588,14 @@
     "user_error_unauthorized": "Unauthorized request to the AI service"
   },
   "files": {
+    "current_path": "Current path",
+    "search_scope": "Search scope",
+    "select_upload_file": "Select file to upload",
+    "show_table_details": "Show file detail columns",
+    "directory_contents": "Directory contents",
+    "select_listed_files": "Select files on this page",
+    "select_named_item": "Select {{name}}",
+    "actions_for_item": "More actions for {{name}}",
     "directory_list_timeout": "Reading the directory timed out; no partial list was returned. Narrow the search and retry, or manage it through SSH.",
     "directory_list_changed": "Directory contents or permissions changed and a complete listing could not be read. Refresh and retry.",
     "directory_list_too_large": "This directory has too many entries to sort completely in the panel. Narrow the search or manage it through SSH.",
@@ -1924,6 +1945,9 @@
     "ip_schedule_off": "Disabled"
   },
   "firewall": {
+    "port_status_stale": "Refresh failed. The port status below is from the last successful check.",
+    "port_status_unavailable": "Port and firewall status is unavailable.",
+    "port_status_checked_at": "Last checked · {{time}}",
     "type_xmlrpc_blocked": "XML-RPC request denied by policy",
     "type_wp_login_failed": "WordPress login failed",
     "type_sqli_blocked": "SQL injection request rejected",
@@ -2292,6 +2316,16 @@
     "adminer_enable_failed_with_reason": "Failed to enable Adminer: {{error}}"
   },
   "website": {
+    "status_backup_maintenance": "Backup maintenance",
+    "view_backup_operation": "View site backups and recovery",
+    "ssl_preflight_review_title": "Review SSL requirements",
+    "ssl_preflight_retry_dns": "Review DNS settings",
+    "ssl_preflight_continue_create": "Create site and request SSL",
+    "ssl_preflight_dns_matches": "DNS matches this server",
+    "ssl_preflight_dns_unmatched": "Check the public IP or CDN origin",
+    "ssl_preflight_verify_ipv6": "Check the AAAA record and IPv6 origin",
+    "ssl_preflight_missing_dns": "No A or AAAA records found",
+    "ssl_preflight_http_help": "Verify that port 80/TCP and /.well-known/acme-challenge/ are publicly reachable.",
     "registry_intro": "Manage your websites, check their status, and find maintenance tools.",
     "registry_site": "Website",
     "registry_connection": "Connection and files",
@@ -3002,6 +3036,15 @@
     "answer_update": "Review the update task details in Settings, verify APT state and core-service health, then retry. Do not refresh or start duplicate tasks while an update runs."
   },
   "settings": {
+    "auto_update_draft": "Unsaved · {{state}}",
+    "auto_update_window_help": "Use the server time zone and 24-hour format, for example 03:00-05:00.",
+    "auto_update_not_saved": "Changes were not saved. {{error}}",
+    "auto_update_save_unconfirmed": "Save could not be confirmed. {{error}}",
+    "auto_update_confirmed": "Last confirmed auto-update state · {{state}}",
+    "update_list_filter": "Filter list",
+    "install_all_updates": "Install all {{count}} updates",
+    "confirm_system_update_scope": "The latest check found {{count}} available updates. This installs all available updates. The list filter changes which packages are shown. The task refreshes package sources before installation, so the available updates may change. It runs in the background and checks package and core service status when finished.",
+    "system_update_scope_changed": "The list of available updates changed. Review the latest list and confirm again.",
     "page_description": "Manage panel accounts, updates, WordPress packages, backups, and operation records in one place.",
     "section_navigation": "Settings section navigation",
     "section_general": "General & Accounts",
@@ -3855,6 +3898,7 @@
     "invalid_threshold": "The event threshold must be an integer from 1 to 10000, and the time window from 1 to 168 hours."
   },
   "wp_access": {
+    "open_password_login": "Sign in with password",
     "title": "WordPress Admin Access",
     "subtitle": "Ordinary sign-in uses the website password. Once enabled, passwordless sign-in uses your current panel session to open WordPress administration.",
     "login_address": "Ordinary Login Address (Website Password Required)",

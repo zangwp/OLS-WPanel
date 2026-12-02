@@ -29,7 +29,7 @@ function setup({hash = '', type = 'wordpress'} = {}) {
         return {success:true, data};
     };
     const context = {
-        URL, AbortController, t:key => key, currentLocale:() => 'en-US', showToast:(...args) => notices.push(args), document:{hidden:false},
+        URL, AbortController, t:key => key, currentLocale:() => 'en-US', showToast:(...args) => notices.push(args), document:{hidden:false, getElementById:() => null},
         window:{location:{pathname:'/panel/websites/1', search:'?lang=en-US', hash}, history:{replaceState(_state, _title, url) { context.window.location.hash = url.slice(url.indexOf('#')); }},
             addEventListener(name, callback) { assert(!listeners.has(name), 'duplicate ' + name + ' listener'); listeners.set(name, callback); },
             removeEventListener(name, callback) { removed.push({name, callback}); if (listeners.get(name) === callback) listeners.delete(name); }},
@@ -69,8 +69,8 @@ test('PHP security does not read WordPress jobs, credentials or maintenance stat
     assert.deepEqual(paths(calls), ['/websites/1', '/websites/1/security-status']); assert.equal(intervals.size, 0);
 });
 
-for (const anchor of ['site-monitoring', 'site-wp-anomaly']) {
-    test(anchor + ' deep link loads security and scrolls after the site renders', async () => {
+for (const [anchor, tab, expected] of [['site-monitoring', 'security', securityPaths], ['site-wp-anomaly', 'security', securityPaths], ['site-ssl', 'overview', overviewPaths]]) {
+    test(anchor + ' deep link loads its section and scrolls after the site renders', async () => {
         const {page, context, calls} = setup({hash:'#' + anchor});
         const scrolled = [];
         context.document.getElementById = id => id === 'panel-main'
@@ -78,10 +78,10 @@ for (const anchor of ['site-monitoring', 'site-wp-anomaly']) {
             : {getBoundingClientRect:() => ({top:400})};
         context.window.getComputedStyle = () => ({scrollMarginTop:'24px'});
         page.init(); await settle();
-        assert.equal(page.detailTab, 'security');
-        assert.deepEqual(paths(calls).sort(), ['/websites/1', ...securityPaths].sort());
+        assert.equal(page.detailTab, tab);
+        assert.deepEqual(paths(calls).sort(), ['/websites/1', ...expected].sort());
         assert.deepEqual(scrolled, [412]);
-        page.scrollDetailAnchor(); page.setDetailTab('overview'); await settle();
+        page.scrollDetailAnchor(); page.setDetailTab('cache'); await settle();
         assert.deepEqual(scrolled, [412], 'queued navigation must not scroll a hidden panel');
     });
 }
@@ -244,7 +244,7 @@ test('leaving security for logs cancels a real API maintenance read without a br
     const requests = [];
     Object.assign(context, {
         FormData, setTimeout, clearTimeout, console:{error() {}},
-        document:{hidden:false, body:{dataset:{panelPrefix:'/panel'}}, querySelector:() => null},
+        document:{hidden:false, body:{dataset:{panelPrefix:'/panel'}}, querySelector:() => null, getElementById:() => null},
         fetch:async (url, options) => {
             const route = url.replace('/panel/api', ''); requests.push({route, options});
             if (route.endsWith('/maintenance')) return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('signal is aborted without reason', 'AbortError')), {once:true}));

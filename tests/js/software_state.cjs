@@ -34,7 +34,7 @@ function setup(overrides = {}) {
             watches.add(watcher);
             return () => watches.delete(watcher);
         } },
-        t: key => key, showToast() {}, confirmModal: async () => true,
+        t: key => key, fmtTime: value => value, showToast() {}, confirmModal: async () => true,
         setTimeout: (callback, delay) => { timers.set(++nextTimer, callback); delays.set(nextTimer, delay); return nextTimer; },
         clearTimeout: id => { timers.delete(id); delays.delete(id); },
         api: async () => ({ success: true, data: [{ service: 'lsws', name: 'OpenLiteSpeed' }] }),
@@ -765,6 +765,47 @@ test('guard errors remain independent and preserve old rows until an explicit su
     await guard.action('lsws','stop');assert.equal(calls.length,1,'unverified old service status must not authorize an action');assert.equal(timers.size,1);
     context.api=async()=>({success:true,data:[]});await guard.fetchStatus(true);
     assert.equal(guard.statusError,'');assert.equal(guard.statusLoaded,true);assert.equal(guard.services.length,0);assert.equal(timers.size,1);guard.destroy();
+});
+
+test('service refresh timestamps only successfully read results', async () => {
+    const read = deferred();
+    const { context } = setup({ api: () => read.promise });
+    const guard = context.processGuard();
+    assert.equal(guard.statusCheckedAt, '');
+    const pending = guard.fetchStatus(true);
+    assert.equal(guard.statusCheckedAt, '');
+    read.resolve({ success: true, data: [{ service: 'lsws' }] });
+    await pending;
+    const stamp = guard.statusCheckedAt;
+    assert(Number.isFinite(Date.parse(stamp)));
+    context.api = async () => { throw Error('offline'); };
+    await guard.fetchStatus(true);
+    assert.equal(guard.statusCheckedAt, stamp);
+    assert.equal(guard.statusError, 'offline');
+    guard.destroy();
+});
+
+test('PHP checks refresh only runtime inventory and health, and preserve the last timestamp on failure', async () => {
+    const calls = [];
+    const runtime = deferred(), health = deferred();
+    const { context } = setup({ api: url => {
+        calls.push(url);
+        return url === '/software/php-runtimes' ? runtime.promise : health.promise;
+    } });
+    const manager = context.softwareManager();
+    assert.equal(manager.healthCheckedAt(), '');
+    const pending = manager.refreshPHPChecks();
+    await manager.refreshPHPChecks();
+    assert.deepEqual(calls, ['/software/php-runtimes', '/software/health?fresh=1']);
+    const checkedAt = '2026-12-02T01:30:00Z';
+    runtime.resolve({ success: true, data: [{ version: '8.5', installed: true }] });
+    health.resolve({ success: true, data: { checked_at: checkedAt, php: [] } });
+    await pending;
+    assert.equal(manager.healthCheckedAt(), checkedAt);
+    context.api = async () => { throw Error('offline'); };
+    await manager.refreshPHPChecks();
+    assert.equal(manager.healthError, 'offline');
+    assert.equal(manager.healthCheckedAt(), checkedAt);
 });
 
 test('old guard failure cannot clear current loading or replace the latest result',async()=>{
